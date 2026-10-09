@@ -500,6 +500,9 @@ fn update(state: &mut State, message: Message) -> Task<Message> {
     {
         return iced::clipboard::write(text);
     }
+    if let Some(task_id) = extract_reveal_task(&message) {
+        return reveal_task_anchor(state, &task_id);
+    }
     match message {
         Message::AreaSelected(area) => {
             switch_area(state, area);
@@ -1570,27 +1573,19 @@ fn update(state: &mut State, message: Message) -> Task<Message> {
                             staged_binding = Some((slug, ax.session.scope.clone()));
                         }
                         interaction::flush_all_pending(&mut ax.session);
-                        ax.session.messages.push(chat_store::ChatMessage {
-                            role: chat_store::Role::Assistant,
-                            content: vec![chat_store::ContentBlock::ToolUse { id, name, input }],
-                            timestamp: String::new(),
-                            is_priming: false,
-                        });
+                        ax.session
+                            .push_assistant(chat_store::ContentBlock::ToolUse { id, name, input });
                         ax.needs_flush = true;
                         ax.chat_ui_dirty = true;
                         force_materialize = true;
                     }
                     AgentEvent::ToolResult { id, name, output } => {
-                        ax.session.messages.push(chat_store::ChatMessage {
-                            role: chat_store::Role::Assistant,
-                            content: vec![chat_store::ContentBlock::ToolResult {
+                        ax.session
+                            .push_assistant(chat_store::ContentBlock::ToolResult {
                                 id,
                                 name,
                                 output,
-                            }],
-                            timestamp: String::new(),
-                            is_priming: false,
-                        });
+                            });
                         ax.needs_flush = true;
                         ax.chat_ui_dirty = true;
                         force_materialize = true;
@@ -1692,6 +1687,46 @@ fn update(state: &mut State, message: Message) -> Task<Message> {
                         // Shell empty until oneshot settles (or clear if ineligible).
                         interaction::sync_oneshot_chips(ax, agent_input_hints);
                     }
+                    AgentEvent::TaskUpdate(update) => {
+                        // A new task or a state change is written now;
+                        // progress ticks wait for the coalesced flush.
+                        if interaction::apply_task_update(&mut ax.session, &update) {
+                            ax.needs_flush = !interaction::persist_session_snapshot(
+                                &ax.session,
+                                proj_root.as_deref(),
+                            );
+                        } else {
+                            ax.needs_flush = true;
+                        }
+                        ax.chat_ui_dirty = true;
+                        force_materialize = true;
+                    }
+                    AgentEvent::AgentTurnStarted => {
+                        interaction::apply_agent_turn_started(&mut ax.session);
+                        ax.needs_flush = true;
+                        ax.chat_ui_dirty = true;
+                        force_materialize = true;
+                    }
+                    AgentEvent::AgentTurnEnded => {
+                        interaction::apply_agent_turn_ended(&mut ax.session);
+                        ax.needs_flush = !interaction::persist_session_snapshot(
+                            &ax.session,
+                            proj_root.as_deref(),
+                        );
+                        ax.chat_ui_dirty = true;
+                        force_materialize = true;
+                    }
+                    AgentEvent::ProcessEnded => {
+                        tracing::info!(key, "agent harness process ended");
+                        if ax.session.interrupt_running_tasks() {
+                            ax.needs_flush = !interaction::persist_session_snapshot(
+                                &ax.session,
+                                proj_root.as_deref(),
+                            );
+                        }
+                        ax.chat_ui_dirty = true;
+                        force_materialize = true;
+                    }
                     AgentEvent::Error(msg) => {
                         // Defensive: stringified session-not-found (older
                         // workers / odd protocol shapes) still recovers.
@@ -1717,6 +1752,7 @@ fn update(state: &mut State, message: Message) -> Task<Message> {
                                 ))],
                                 timestamp: String::new(),
                                 is_priming: false,
+                                notice: false,
                             });
                             ax.chat_ui_dirty = true;
                             force_materialize = true;
@@ -4420,6 +4456,8 @@ fn chat_block_role_label(kind: widget::text_edit::BlockKind) -> &'static str {
         widget::text_edit::BlockKind::System => "System",
         widget::text_edit::BlockKind::UserChoiceQuestion => "Question",
         widget::text_edit::BlockKind::UserChoiceAnswer => "Answer",
+        widget::text_edit::BlockKind::Task => "Task",
+        widget::text_edit::BlockKind::Notice => "Notice",
     }
 }
 
@@ -4968,6 +5006,52 @@ fn extract_copy_full_idx(msg: &Message) -> Option<usize> {
         Message::Change(area::change::Message::Interaction(im)) => from_im(im),
         _ => None,
     }
+}
+
+/// Pull a running-indicator task id from an interaction message.
+fn extract_reveal_task(msg: &Message) -> Option<String> {
+    fn from_im(im: &interaction::Msg) -> Option<String> {
+        match im {
+            interaction::Msg::AgentChat(widget::agent_chat::Msg::RevealTask(id)) => {
+                Some(id.clone())
+            }
+            _ => None,
+        }
+    }
+    match msg {
+        Message::Interaction(im) => from_im(im),
+        Message::Caps(area::caps::Message::Interaction(im)) => from_im(im),
+        Message::Codex(area::codex::Message::Interaction(im)) => from_im(im),
+        Message::Ideas(area::ideas::Message::Interaction(im)) => from_im(im),
+        Message::Change(area::change::Message::Interaction(im)) => from_im(im),
+        _ => None,
+    }
+}
+
+/// Scroll the active chat to a task's anchor, the way find jumps to a block.
+fn reveal_task_anchor(state: &mut State, task_id: &str) -> Task<Message> {
+    let Some(scope) = state.active_scope() else {
+        return Task::none();
+    };
+    let Some(ax) = state
+        .interactions
+        .get_mut(&scope)
+        .and_then(|ix| ix.active_mut())
+    else {
+        return Task::none();
+    };
+    let Some(block_idx) = widget::agent_chat::task_anchor_block(&ax.session, task_id) else {
+        return Task::none();
+    };
+    // Unstick so streaming auto-snap cannot undo the jump, and keep the
+    // scroll-preservation wrapper from replaying the old offset.
+    ax.stick_to_bottom = false;
+    ax.pending_snap_to_bottom = false;
+    state.chat_scroll_overridden = true;
+    widget::find::scroll_block_to_top(
+        widget::agent_chat::CHAT_SCROLLABLE_ID,
+        widget::find::chat_block_widget_id(block_idx),
+    )
 }
 
 /// Pull a cmd-clicked path reference out of any message route that carries
@@ -6084,15 +6168,20 @@ pub(crate) mod test_support {
     /// The single lock guarding `HOME` mutation across all test modules.
     static HOME_LOCK: Mutex<()> = Mutex::new(());
 
-    /// Run `f` with `HOME` set to `home` so `config::data_dir` resolves under
-    /// it, restoring the previous value afterward. Serialised through
-    /// `HOME_LOCK` so concurrent tests never race on the env var.
+    /// Run `f` with `HOME` set to `home`, and this thread's config dir at
+    /// `home/.config/duckboard` so `config::data_dir` resolves under it,
+    /// restoring both afterward. Serialised through `HOME_LOCK` so concurrent
+    /// tests never race on the env var.
     pub(crate) fn with_home<R>(home: &Path, f: impl FnOnce() -> R) -> R {
         let _guard = HOME_LOCK.lock().unwrap_or_else(|p| p.into_inner());
         let prev = std::env::var_os("HOME");
         // SAFETY: tests serialise through HOME_LOCK so concurrent set_var is impossible.
         unsafe { std::env::set_var("HOME", home) };
+        let prev_config = crate::config::replace_config_dir_override(Some(
+            home.join(".config").join("duckboard"),
+        ));
         let out = f();
+        crate::config::replace_config_dir_override(prev_config);
         // SAFETY: same lock guarantees no concurrent reader observing the
         // mutation race here.
         unsafe {

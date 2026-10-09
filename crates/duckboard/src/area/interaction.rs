@@ -10,7 +10,7 @@ use duckchat::{Attachment, ModelRef};
 use std::path::Path;
 
 use crate::agent::{AgentHandle, SlashCommand};
-use crate::chat_store::{ChatMessage, ChatSession, ContentBlock, Role};
+use crate::chat_store::{ChatSession, ContentBlock};
 use crate::highlight::SyntaxHighlighter;
 use crate::scope::ScopeKind;
 use crate::theme;
@@ -826,6 +826,7 @@ impl InteractionState {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::chat_store::{ChatMessage, Role};
     use crate::widget::text_edit::BlockKind;
 
     /// Build the scope orientation blurb the way `send_prompt_text` does, so
@@ -1168,6 +1169,7 @@ mod tests {
             content: vec![ContentBlock::Text("hello".into())],
             timestamp: String::new(),
             is_priming: false,
+            notice: false,
         });
         assert!(ax.resumable_session_id().is_some());
 
@@ -1180,6 +1182,365 @@ mod tests {
         assert!(!ax.session.is_streaming);
         // Transcript is left intact for the next send / handle-backed retry.
         assert_eq!(ax.session.messages.len(), 1);
+    }
+
+    fn task_update(
+        id: &str,
+        state: duckchat::event::TaskState,
+        title: &str,
+        progress: Option<&str>,
+        summary: Option<&str>,
+    ) -> duckchat::event::TaskUpdate {
+        duckchat::event::TaskUpdate {
+            id: id.into(),
+            parent_tool_id: (!title.is_empty()).then(|| format!("call-{id}")),
+            title: title.into(),
+            state,
+            progress: progress.map(str::to_string),
+            summary: summary.map(str::to_string),
+        }
+    }
+
+    fn texts(session: &ChatSession, notice: bool) -> Vec<String> {
+        session
+            .messages
+            .iter()
+            .filter(|m| m.role == Role::Assistant && m.notice == notice)
+            .flat_map(|m| &m.content)
+            .filter_map(|block| match block {
+                ContentBlock::Text(t) => Some(t.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// @spec chat/background-tasks Task tracking: Task updates upsert one entry and anchor it once
+    #[test]
+    fn task_updates_upsert_one_entry_and_anchor_it_once() {
+        use duckchat::event::TaskState;
+        let anchors = |session: &ChatSession| -> Vec<usize> {
+            session
+                .messages
+                .iter()
+                .enumerate()
+                .filter(|(_, m)| {
+                    matches!(&m.content[..], [ContentBlock::Task { task_id }] if task_id == "t1")
+                })
+                .map(|(i, _)| i)
+                .collect()
+        };
+        // GIVEN a session receiving task updates for one task id.
+        let mut session = ChatSession::new("t".into());
+        session.push_assistant(ContentBlock::ToolUse {
+            id: "call-t1".into(),
+            name: "Task".into(),
+            input: "{}".into(),
+        });
+        session.pending_text = "Started a build.".into();
+
+        // WHEN the first update arrives.
+        let first = task_update("t1", TaskState::Running, "Run build", None, None);
+        assert!(apply_task_update(&mut session, &first));
+
+        // THEN it places one anchor at the current transcript position.
+        assert_eq!(anchors(&session), [session.messages.len() - 1]);
+        assert!(matches!(
+            &session.messages[session.messages.len() - 2].content[..],
+            [ContentBlock::Text(t)] if t == "Started a build."
+        ));
+
+        // WHEN later updates follow.
+        let progress = task_update("t1", TaskState::Running, "", Some("compiling"), None);
+        assert!(!apply_task_update(&mut session, &progress));
+        let done = task_update("t1", TaskState::Completed, "", None, Some("Build passed"));
+        assert!(apply_task_update(&mut session, &done));
+
+        // THEN they change that entry's state, progress, and summary.
+        assert_eq!(session.tasks.len(), 1);
+        let task = &session.tasks[0];
+        assert_eq!(
+            task.state,
+            crate::chat_store::BackgroundTaskState::Completed
+        );
+        assert_eq!(task.progress.as_deref(), Some("compiling"));
+        assert_eq!(task.summary.as_deref(), Some("Build passed"));
+        assert_eq!(task.title, "Run build");
+        assert_eq!(task.parent_tool_id.as_deref(), Some("call-t1"));
+
+        // AND no further anchor is added for that id.
+        assert_eq!(anchors(&session).len(), 1);
+    }
+
+    /// @spec chat/background-tasks Agent notices: An agent turn is stored as one notice linked to its task
+    #[test]
+    fn an_agent_turn_is_stored_as_one_notice_linked_to_its_task() {
+        use crate::chat_store::NoticeState;
+        use duckchat::event::TaskState;
+        // GIVEN a session whose most recently finished task is known.
+        let mut session = ChatSession::new("t".into());
+        apply_task_update(
+            &mut session,
+            &task_update("t1", TaskState::Running, "Survey", None, None),
+        );
+        apply_task_update(
+            &mut session,
+            &task_update("t1", TaskState::Completed, "", None, Some("Found 3")),
+        );
+
+        // WHEN an agent turn starts, streams content, and ends.
+        let before = session.messages.len();
+        apply_agent_turn_started(&mut session);
+        apply_answer_content_delta(&mut session, "The survey found ");
+        apply_answer_content_delta(&mut session, "three issues.");
+        flush_all_pending(&mut session);
+        session.push_assistant(ContentBlock::ToolUse {
+            id: "call-9".into(),
+            name: "Read".into(),
+            input: "{}".into(),
+        });
+        apply_answer_content_delta(&mut session, "Fixing the first.");
+        apply_agent_turn_ended(&mut session);
+
+        // THEN that content is stored as a single notice.
+        let notice = &session.messages[before..];
+        assert!(notice.iter().all(|m| m.notice));
+        assert_eq!(
+            texts(&session, true),
+            ["The survey found three issues.", "Fixing the first."]
+        );
+        let starts: Vec<_> = notice
+            .iter()
+            .flat_map(|m| &m.content)
+            .filter_map(|block| match block {
+                ContentBlock::NoticeStart { task_id, state } => Some((task_id.clone(), *state)),
+                _ => None,
+            })
+            .collect();
+        // AND the notice links to that most recently finished task.
+        assert_eq!(starts, [(Some("t1".to_string()), NoticeState::Closed)]);
+        assert!(!session.notice_open());
+    }
+
+    /// @spec chat/background-tasks Agent notices: A send during an agent turn keeps the notice and the new turn apart
+    #[test]
+    fn a_send_during_an_agent_turn_keeps_the_notice_and_the_new_turn_apart() {
+        // GIVEN an agent turn in progress.
+        let mut session = ChatSession::new("t".into());
+        apply_agent_turn_started(&mut session);
+        apply_answer_content_delta(&mut session, "Task done; ");
+
+        // WHEN the user sends a message and agent turn content keeps arriving
+        // before the agent turn ends.
+        begin_user_turn(&mut session, "thanks, next?".into());
+        apply_answer_content_delta(&mut session, "checking results.");
+        apply_agent_turn_ended(&mut session);
+        apply_answer_content_delta(&mut session, "Next is the docs.");
+        flush_all_pending(&mut session);
+        session.is_streaming = false;
+
+        // THEN content inside the agent turn's brackets stays in the notice.
+        assert_eq!(texts(&session, true), ["Task done; ", "checking results."]);
+
+        // AND the user's turn content follows separately from the notice.
+        assert_eq!(texts(&session, false), ["Next is the docs."]);
+        let user = session
+            .messages
+            .iter()
+            .position(|m| m.role == Role::User)
+            .unwrap();
+        assert!(!session.messages[user].notice);
+        let answer = session.messages.last().unwrap();
+        assert!(!answer.notice);
+        assert!(
+            session.messages[..session.messages.len() - 1]
+                .iter()
+                .any(|m| m.notice)
+        );
+    }
+
+    /// @spec chat/cancel-resync Draft capture on cancellation: Notice text is never captured
+    #[test]
+    fn notice_text_is_never_captured() {
+        // GIVEN an agent turn whose notice text is streaming, AND no user turn
+        // answer draft in flight.
+        let mut session = ChatSession::new("t".into());
+        apply_agent_turn_started(&mut session);
+        apply_answer_content_delta(&mut session, "Reacting to the finished task");
+
+        // WHEN the user cancels.
+        capture_unsynced_draft(&mut session);
+
+        // THEN the session has no unsynced draft.
+        assert!(session.unsynced_draft.is_none());
+    }
+
+    /// Provider whose main runtime only counts shutdowns, so a test can see a
+    /// cancel reach the worker behind a chat agent handle.
+    struct ShutdownCountingProvider(std::sync::Arc<std::sync::atomic::AtomicUsize>);
+
+    struct ShutdownCountingRuntime(std::sync::Arc<std::sync::atomic::AtomicUsize>);
+
+    #[async_trait::async_trait]
+    impl duckchat::MainRuntime for ShutdownCountingRuntime {
+        async fn ensure_hot(&mut self) -> Result<(), duckchat::Error> {
+            Ok(())
+        }
+
+        async fn run_turn(
+            &mut self,
+            _req: duckchat::TurnRequest,
+            _events: tokio::sync::mpsc::Sender<duckchat::AgentEvent>,
+            _cancel: duckchat::CancelToken,
+            _pending: std::sync::Arc<duckchat::PendingUserChoices>,
+        ) -> Result<duckchat::TurnOutcome, duckchat::Error> {
+            Err(duckchat::Error::Other("no turns in this test".into()))
+        }
+
+        async fn shutdown(&mut self) {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    struct NoOneshot;
+
+    #[async_trait::async_trait]
+    impl duckchat::OneshotRuntime for NoOneshot {
+        async fn ensure_hot(&mut self) -> Result<(), duckchat::Error> {
+            Ok(())
+        }
+
+        async fn prompt(
+            &mut self,
+            _kind: duckchat::OneshotKind,
+            _text: String,
+        ) -> Result<String, duckchat::Error> {
+            Err(duckchat::Error::Other("no oneshots in this test".into()))
+        }
+
+        async fn rotate(&mut self) -> Result<(), duckchat::Error> {
+            Ok(())
+        }
+
+        async fn shutdown(&mut self) {}
+    }
+
+    #[async_trait::async_trait]
+    impl duckchat::Provider for ShutdownCountingProvider {
+        fn id(&self) -> &str {
+            "shutdown-counting"
+        }
+
+        fn capabilities(&self) -> duckchat::Capabilities {
+            duckchat::Capabilities::default()
+        }
+
+        fn list_commands(&self, _project_root: &std::path::Path) -> Vec<SlashCommand> {
+            Vec::new()
+        }
+
+        fn open_main_runtime(
+            &self,
+            _working_dir: &std::path::Path,
+        ) -> Box<dyn duckchat::MainRuntime> {
+            Box::new(ShutdownCountingRuntime(self.0.clone()))
+        }
+
+        fn open_oneshot_runtime(
+            &self,
+            _working_dir: &std::path::Path,
+            _preferred_model: Option<String>,
+        ) -> Box<dyn duckchat::OneshotRuntime> {
+            Box::new(NoOneshot)
+        }
+
+        async fn title_summary(
+            &self,
+            _req: duckchat::TitleRequest,
+            _working_dir: &std::path::Path,
+        ) -> Result<String, duckchat::Error> {
+            Err(duckchat::Error::Other("unused".into()))
+        }
+
+        async fn reply_suggestions(
+            &self,
+            _req: duckchat::ReplySuggestionRequest,
+            _working_dir: &std::path::Path,
+        ) -> Result<Vec<String>, duckchat::Error> {
+            Err(duckchat::Error::Other("unused".into()))
+        }
+    }
+
+    /// @spec chat/background-tasks Global cancel: Cancel stops background work when no turn is in progress
+    #[tokio::test]
+    async fn cancel_stops_background_work_when_no_turn_is_in_progress() {
+        use crate::chat_store::{BackgroundTaskState, NoticeState};
+        use duckchat::event::{TaskState, TaskUpdate};
+        let shutdowns = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (events, _events_rx) = tokio::sync::mpsc::channel(8);
+        let handle = duckchat::spawn_worker(
+            ShutdownCountingProvider(shutdowns.clone()),
+            std::env::temp_dir(),
+            events,
+            None,
+        );
+
+        // GIVEN a session with running tasks and an open notice, AND no turn
+        // streaming.
+        let mut ax = AgentSession::new("change-1".to_string(), ScopeKind::Change);
+        ax.agent_handle = Some(handle);
+        for id in ["t1", "t2"] {
+            ax.session.upsert_task(&TaskUpdate {
+                id: id.into(),
+                parent_tool_id: None,
+                title: format!("Task {id}"),
+                state: TaskState::Running,
+                progress: None,
+                summary: None,
+            });
+        }
+        ax.session.open_notice();
+        apply_answer_content_delta(&mut ax.session, "Reacting to an earlier task");
+        assert!(!ax.session.is_streaming);
+        assert!(cancel_available(&ax.session));
+        let mut ix = InteractionState::default();
+        ix.sessions.push(ax);
+        ix.active_session = 0;
+
+        // WHEN the user cancels.
+        let hl = SyntaxHighlighter::new();
+        handle_agent_chat(&mut ix, agent_chat::Msg::CancelPressed, &hl, false);
+
+        // THEN the cancel reaches the chat agent handle (its worker ends
+        // main heat with no turn running).
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while shutdowns.load(std::sync::atomic::Ordering::SeqCst) == 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("cancel should reach the worker");
+
+        // AND the running tasks end as cancelled.
+        let session = &ix.sessions[0].session;
+        assert!(
+            session
+                .tasks
+                .iter()
+                .all(|t| t.state == BackgroundTaskState::Cancelled)
+        );
+
+        // AND the open notice ends as cancelled, keeping its text.
+        assert!(!session.notice_open());
+        assert!(session.messages.iter().any(|m| matches!(
+            &m.content[..],
+            [ContentBlock::NoticeStart {
+                state: NoticeState::Cancelled,
+                ..
+            }]
+        )));
+        assert!(session.messages.iter().any(|m| m.notice
+            && matches!(&m.content[..], [ContentBlock::Text(t)] if t == "Reacting to an earlier task")));
+        assert!(session.unsynced_draft.is_none());
     }
 
     #[test]
@@ -1598,6 +1959,7 @@ mod tests {
             }],
             timestamp: String::new(),
             is_priming: false,
+            notice: false,
         });
         ax.chat_ui_dirty = true;
 
@@ -1727,6 +2089,7 @@ mod tests {
             }],
             timestamp: String::new(),
             is_priming: false,
+            notice: false,
         });
 
         assert!(ax.session.pending_text.is_empty());
@@ -1874,12 +2237,14 @@ mod tests {
             content: vec![ContentBlock::Text("kept outline draft".into())],
             timestamp: String::new(),
             is_priming: false,
+            notice: false,
         });
         ax.session.messages.push(ChatMessage {
             role: Role::User,
             content: vec![ContentBlock::Text("confirm".into())],
             timestamp: String::new(),
             is_priming: false,
+            notice: false,
         });
         ax.session.unsynced_draft = Some("kept outline draft".into());
 
@@ -1925,6 +2290,7 @@ mod tests {
             content: vec![ContentBlock::Text("user asks".into())],
             timestamp: String::new(),
             is_priming: false,
+            notice: false,
         });
         apply_answer_content_delta(&mut ax.session, "first");
         let hl = SyntaxHighlighter::new();
@@ -2007,6 +2373,7 @@ mod tests {
             content: vec![ContentBlock::Text("user asks".into())],
             timestamp: String::new(),
             is_priming: false,
+            notice: false,
         });
         apply_answer_content_delta(&mut ax.session, "partial answer");
         let hl = SyntaxHighlighter::new();
@@ -2030,6 +2397,7 @@ mod tests {
             }],
             timestamp: String::new(),
             is_priming: false,
+            notice: false,
         });
         apply_answer_content_delta(&mut ax.session, "after tool");
         materialize_chat_ui(&mut ax, &hl);
@@ -2604,6 +2972,7 @@ mod tests {
             content: vec![ContentBlock::Text(text.to_string())],
             timestamp: String::new(),
             is_priming: false,
+            notice: false,
         });
         ax
     }
@@ -2999,11 +3368,10 @@ fn handle_agent_chat(
                     rehighlight_input(&mut ax.chat_input, highlighter);
                     ax.chat_completion.visible = false;
                 } else if ax.queue_editor.is_some() {
-                    // Streaming + empty input + queue present → interrupt.
-                    // The queue will auto-flush when TurnComplete arrives.
-                    if let Some(handle) = &ax.agent_handle {
-                        handle.cancel();
-                    }
+                    // Streaming + empty input + queue present → interrupt
+                    // through the global cancel. The queue will auto-flush
+                    // when TurnComplete arrives.
+                    cancel_all(ax, highlighter);
                 }
                 // Streaming + empty input + no queue → no-op.
             } else {
@@ -3049,22 +3417,7 @@ fn handle_agent_chat(
             ax.chat_input_focused = true;
         }
 
-        agent_chat::Msg::CancelPressed => {
-            // The agent runtime will not record the still-streaming reply of
-            // a cancelled turn; stash it so the next send can resync it.
-            // Deltas may keep arriving until the agent stops — mark the
-            // cancel so TurnComplete re-captures the grown draft.
-            capture_unsynced_draft(&mut ax.session);
-            ax.cancel_in_flight = true;
-            if let Some(handle) = &ax.agent_handle {
-                handle.cancel();
-            }
-            // Cancel also completes a parked choice as cancelled (handle side).
-            clear_user_choice_shell(ax);
-            // Drop staged follow-up so post-`TurnComplete` cannot dispatch
-            // the original message after the user backed out of priming.
-            clear_priming_followup(ax);
-        }
+        agent_chat::Msg::CancelPressed => cancel_all(ax, highlighter),
         agent_chat::Msg::QueueAction(action) => {
             if let text_edit::EditorAction::OpenUrl(url) = &action {
                 if let Err(err) = opener::open(url) {
@@ -3142,8 +3495,9 @@ fn handle_agent_chat(
             // viewport and iced suppresses on_scroll.
             recompute_fast_response_top_pad(ax, viewport_h, content_h);
         }
-        agent_chat::Msg::CopyFull(_) => {
-            // Clipboard write is intercepted in `main::update` (needs a Task).
+        agent_chat::Msg::CopyFull(_) | agent_chat::Msg::RevealTask(_) => {
+            // Clipboard write and the scroll to a task's anchor are
+            // intercepted in `main::update` (they need a Task).
         }
     }
 
@@ -3484,6 +3838,7 @@ pub fn settle_user_choice_transcript(ax: &mut AgentSession, answer_text: String)
             content: vec![ContentBlock::UserChoiceQuestion { text }],
             timestamp: String::new(),
             is_priming: false,
+            notice: false,
         });
     }
 
@@ -3492,6 +3847,7 @@ pub fn settle_user_choice_transcript(ax: &mut AgentSession, answer_text: String)
         content: vec![ContentBlock::UserChoiceAnswer { text: answer_text }],
         timestamp: String::new(),
         is_priming: false,
+        notice: false,
     });
 
     ax.needs_flush = true;
@@ -3600,6 +3956,7 @@ pub fn send_prompt_text(ax: &mut AgentSession, text: String, highlighter: &Synta
             content: vec![crate::chat_store::ContentBlock::Text(priming_text.clone())],
             timestamp: String::new(),
             is_priming: true,
+            notice: false,
         });
         ax.session.is_streaming = true;
         ax.session.pending_text.clear();
@@ -3706,15 +4063,7 @@ pub fn send_prompt_text(ax: &mut AgentSession, text: String, highlighter: &Synta
     // text.
     let prompt = apply_resync_reminder(prompt, &mut ax.session);
 
-    ax.session.messages.push(crate::chat_store::ChatMessage {
-        role: crate::chat_store::Role::User,
-        content: vec![crate::chat_store::ContentBlock::Text(text)],
-        timestamp: String::new(),
-        is_priming: false,
-    });
-    ax.session.is_streaming = true;
-    ax.session.pending_text.clear();
-    ax.session.pending_reasoning.clear();
+    begin_user_turn(&mut ax.session, text);
     // A new turn is starting — a stale cancel flag must not make this turn's
     // completed draft look cancelled at its TurnComplete.
     ax.cancel_in_flight = false;
@@ -3907,6 +4256,8 @@ fn build_history_preamble(messages: &[crate::chat_store::ChatMessage]) -> String
                     out.push_str(text);
                     out.push_str("\n\n");
                 }
+                // Markers only: the conversation text lives in other blocks.
+                ContentBlock::Task { .. } | ContentBlock::NoticeStart { .. } => {}
             }
         }
     }
@@ -4180,12 +4531,7 @@ pub fn materialize_chat_ui(ax: &mut AgentSession, highlighter: &SyntaxHighlighte
 pub fn flush_pending_reasoning(session: &mut ChatSession) {
     if !session.pending_reasoning.is_empty() {
         let text = std::mem::take(&mut session.pending_reasoning);
-        session.messages.push(ChatMessage {
-            role: Role::Assistant,
-            content: vec![ContentBlock::Reasoning(text)],
-            timestamp: String::new(),
-            is_priming: false,
-        });
+        session.push_assistant(ContentBlock::Reasoning(text));
     }
 }
 
@@ -4193,12 +4539,7 @@ pub fn flush_pending_reasoning(session: &mut ChatSession) {
 pub fn flush_pending_text(session: &mut ChatSession) {
     if !session.pending_text.is_empty() {
         let text = std::mem::take(&mut session.pending_text);
-        session.messages.push(ChatMessage {
-            role: Role::Assistant,
-            content: vec![ContentBlock::Text(text)],
-            timestamp: String::new(),
-            is_priming: false,
-        });
+        session.push_assistant(ContentBlock::Text(text));
     }
 }
 
@@ -4218,9 +4559,10 @@ pub fn clear_priming_followup(ax: &mut AgentSession) {
 /// Stash the in-flight answer draft at user cancellation so the next send can
 /// resync it to the agent. Text already committed at tool boundaries is
 /// recorded by the agent runtime and is not captured; an empty draft leaves
-/// the session's unsynced draft untouched.
+/// the session's unsynced draft untouched. Notice text is the agent's own
+/// output, not a reply to the user's turn, so it is never captured.
 pub fn capture_unsynced_draft(session: &mut ChatSession) {
-    if !session.pending_text.is_empty() {
+    if !session.pending_text.is_empty() && !session.notice_open() {
         session.unsynced_draft = Some(session.pending_text.clone());
     }
 }
@@ -4240,6 +4582,90 @@ pub fn apply_resync_reminder(prompt: String, session: &mut ChatSession) -> Strin
          reply below as one you already sent — the user's message above responds \
          to it. Do not respond to this block itself.\n\n{draft}\n</system-reminder>"
     )
+}
+
+/// Apply a task update: upsert the entry, anchoring a new task after the
+/// content committed so far. Returns `true` when the task is new or its state
+/// changed (worth persisting); progress alone only needs a dirty flag.
+pub fn apply_task_update(session: &mut ChatSession, update: &duckchat::event::TaskUpdate) -> bool {
+    if !session.tasks.iter().any(|t| t.id == update.id) {
+        flush_all_pending(session);
+    }
+    session.upsert_task(update)
+}
+
+/// The harness started a turn on its own: content from here to
+/// [`apply_agent_turn_ended`] is a notice.
+pub fn apply_agent_turn_started(session: &mut ChatSession) {
+    flush_all_pending(session);
+    session.open_notice();
+}
+
+/// Whether the global cancel has anything to stop: a streaming turn, a
+/// running task, or a notice still streaming.
+pub fn cancel_available(session: &ChatSession) -> bool {
+    session.is_streaming || session.running_tasks().next().is_some() || session.notice_open()
+}
+
+/// The user cancelled: running tasks and an open notice end `Cancelled`.
+/// Notice text streamed so far stays in the notice. Returns `true` when
+/// anything changed.
+pub fn cancel_background_work(session: &mut ChatSession) -> bool {
+    let notice_open = session.notice_open();
+    if notice_open {
+        flush_all_pending(session);
+        session.end_notice(crate::chat_store::NoticeState::Cancelled);
+    }
+    session.cancel_running_tasks() || notice_open
+}
+
+/// The one cancel path: Esc-Esc, the cancel control, and interrupting a turn
+/// to flush the queue all stop the turn and every running task.
+fn cancel_all(ax: &mut AgentSession, highlighter: &SyntaxHighlighter) {
+    // The agent runtime will not record the still-streaming reply of a
+    // cancelled turn; stash it so the next send can resync it. Deltas may
+    // keep arriving until the agent stops — mark the cancel so TurnComplete
+    // re-captures the grown draft.
+    capture_unsynced_draft(&mut ax.session);
+    ax.cancel_in_flight = true;
+    if cancel_background_work(&mut ax.session) {
+        ax.needs_flush = true;
+        materialize_chat_ui(ax, highlighter);
+    }
+    if let Some(handle) = &ax.agent_handle {
+        handle.cancel();
+    }
+    // Cancel also completes a parked choice as cancelled (handle side).
+    clear_user_choice_shell(ax);
+    // Drop staged follow-up so post-`TurnComplete` cannot dispatch the
+    // original message after the user backed out of priming.
+    clear_priming_followup(ax);
+}
+
+/// The harness's own turn ended: commit its content into the notice and
+/// close it.
+pub fn apply_agent_turn_ended(session: &mut ChatSession) {
+    flush_all_pending(session);
+    session.end_notice(crate::chat_store::NoticeState::Closed);
+}
+
+/// Add the user's message and start streaming their turn. Sending during an
+/// agent turn commits the notice text streamed so far into the notice; the
+/// rest of that turn keeps landing there until it ends.
+pub fn begin_user_turn(session: &mut ChatSession, text: String) {
+    if session.notice_open() {
+        flush_all_pending(session);
+    }
+    session.messages.push(crate::chat_store::ChatMessage {
+        role: crate::chat_store::Role::User,
+        content: vec![ContentBlock::Text(text)],
+        timestamp: String::new(),
+        is_priming: false,
+        notice: false,
+    });
+    session.is_streaming = true;
+    session.pending_text.clear();
+    session.pending_reasoning.clear();
 }
 
 /// Apply an answer content delta to the session. Returns `true` when this
@@ -4290,6 +4716,10 @@ pub fn should_materialize_chat_ui(
         AgentEvent::ToolUse { .. }
         | AgentEvent::ToolResult { .. }
         | AgentEvent::TurnComplete
+        | AgentEvent::TaskUpdate(_)
+        | AgentEvent::AgentTurnStarted
+        | AgentEvent::AgentTurnEnded
+        | AgentEvent::ProcessEnded
         | AgentEvent::Error(_)
         | AgentEvent::ProcessExited
         | AgentEvent::SessionNotFound
@@ -4441,8 +4871,8 @@ pub fn handle_agent_chat_key(
         }
     }
 
-    // Esc-Esc to cancel streaming.
-    if *key == keyboard::Key::Named(Named::Escape) && ax.session.is_streaming {
+    // Esc-Esc to cancel the turn and any background work.
+    if *key == keyboard::Key::Named(Named::Escape) && cancel_available(&ax.session) {
         ax.esc_count += 1;
         if ax.esc_count >= 2 {
             return AgentChatKeyResult::Dispatch(agent_chat::Msg::CancelPressed);
@@ -4675,24 +5105,7 @@ pub fn ensure_sessions_with_label(
 /// clone is persisted. Returns whether the write succeeded.
 pub fn persist_session_snapshot(session: &ChatSession, project_root: Option<&Path>) -> bool {
     let mut snapshot = session.clone();
-    if !snapshot.pending_reasoning.is_empty() {
-        let text = std::mem::take(&mut snapshot.pending_reasoning);
-        snapshot.messages.push(ChatMessage {
-            role: Role::Assistant,
-            content: vec![ContentBlock::Reasoning(text)],
-            timestamp: String::new(),
-            is_priming: false,
-        });
-    }
-    if !snapshot.pending_text.is_empty() {
-        let text = std::mem::take(&mut snapshot.pending_text);
-        snapshot.messages.push(ChatMessage {
-            role: Role::Assistant,
-            content: vec![ContentBlock::Text(text)],
-            timestamp: String::new(),
-            is_priming: false,
-        });
-    }
+    flush_all_pending(&mut snapshot);
     crate::chat_store::save_session(&snapshot, project_root).is_ok()
 }
 
@@ -4881,6 +5294,8 @@ pub fn view_column<'a, M: 'a + Clone>(
                     is_streaming: ax.session.is_streaming,
                     is_awaiting_user: ax.is_awaiting_user,
                     esc_count: ax.esc_count,
+                    running: agent_chat::running_indicator(&ax.session),
+                    cancel_available: cancel_available(&ax.session),
                     model_choices,
                     selected_model,
                     show_effort,

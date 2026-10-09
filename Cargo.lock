@@ -1223,6 +1223,7 @@ dependencies = [
  "alacritty_terminal",
  "anyhow",
  "arboard",
+ "async-trait",
  "dark-light",
  "dirs",
  "duckchat",

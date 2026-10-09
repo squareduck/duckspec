@@ -12,7 +12,8 @@ always go through the handle.
   ├─ main path
   │     conversation turns
   │     process-hot after first send when the harness supports it
-  │     cancel ends main heat; next turn may re-warm
+  │     events forwarded between turns
+  │     cancel (any time) ends main heat; next turn may re-warm
   │
   └─ oneshot path (single, shared)
         title summary + reply suggestions
@@ -52,7 +53,8 @@ oneshot on the same handle can run without waiting on a wedged prior call.
 
 Some harnesses cannot (or do not yet) keep a long-lived process. They still implement the
 same handle API and perform equivalent work per call. Callers do not branch on heat
-capability when requesting titles or reply suggestions.
+capability when requesting titles or reply suggestions. Such harnesses produce nothing
+between turns.
 
 ## Relationship to other capabilities
 

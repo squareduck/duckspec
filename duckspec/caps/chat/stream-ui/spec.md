@@ -27,7 +27,7 @@ Deferred materialization SHALL NOT drop stream text from the session.
   run for those deltas
 
 > test: code
-> - crates/duckboard/src/area/interaction.rs:1367
+> - crates/duckboard/src/area/interaction.rs:1728
 
 ### Scenario: Reasoning deltas accumulate on the session without materialization
 
@@ -42,7 +42,7 @@ Deferred materialization SHALL NOT drop stream text from the session.
   run for those deltas
 
 > test: code
-> - crates/duckboard/src/area/interaction.rs:1394
+> - crates/duckboard/src/area/interaction.rs:1755
 
 ## Requirement: Bounded materialization while streaming
 
@@ -72,7 +72,7 @@ tick and regardless of stick-to-bottom.
 - **THEN** chat UI materialization does not run for those deltas alone
 
 > test: code
-> - crates/duckboard/src/area/interaction.rs:1420
+> - crates/duckboard/src/area/interaction.rs:1781
 
 ### Scenario: Stream UI tick materializes accumulated session answer text into the chat UI
 
@@ -88,7 +88,7 @@ tick and regardless of stick-to-bottom.
 - **AND** the live answer presented by the chat UI includes that session answer text
 
 > test: code
-> - crates/duckboard/src/area/interaction.rs:1452
+> - crates/duckboard/src/area/interaction.rs:1813
 
 ### Scenario: Stream UI tick skips materialize while scrolled up in history
 
@@ -99,7 +99,7 @@ tick and regardless of stick-to-bottom.
 - **AND** the session still holds the accumulated pure-content text
 
 > test: code
-> - crates/duckboard/src/area/interaction.rs:1485
+> - crates/duckboard/src/area/interaction.rs:1846
 
 ### Scenario: Re-sticking to bottom materializes deferred content
 
@@ -113,7 +113,7 @@ tick and regardless of stick-to-bottom.
 - **AND** the live answer presented by the chat UI includes the deferred session text
 
 > test: code
-> - crates/duckboard/src/area/interaction.rs:1503
+> - crates/duckboard/src/area/interaction.rs:1864
 
 ### Scenario: Tool use materializes the chat UI immediately with an Activity row
 
@@ -123,7 +123,7 @@ tick and regardless of stick-to-bottom.
 - **AND** the chat UI includes an Activity row for that tool
 
 > test: code
-> - crates/duckboard/src/area/interaction.rs:1577
+> - crates/duckboard/src/area/interaction.rs:1938
 
 ### Scenario: Turn complete materializes the final answer immediately
 
@@ -137,7 +137,7 @@ tick and regardless of stick-to-bottom.
   UI tick
 
 > test: code
-> - crates/duckboard/src/area/interaction.rs:1619
+> - crates/duckboard/src/area/interaction.rs:1981
 
 ### Scenario: Answer-to-reasoning channel switch materializes without committing the answer
 
@@ -147,7 +147,7 @@ tick and regardless of stick-to-bottom.
 - **AND** the open answer draft remains uncommitted on the session
 
 > test: code
-> - crates/duckboard/src/area/interaction.rs:1739
+> - crates/duckboard/src/area/interaction.rs:2102
 
 ## Requirement: Settled and live editor refresh
 
@@ -176,7 +176,7 @@ still keep their editors.
 - **AND** that editor is not replaced by a newly constructed editor for the same lines
 
 > test: code
-> - crates/duckboard/src/area/interaction.rs:1919
+> - crates/duckboard/src/area/interaction.rs:2284
 
 ### Scenario: Suffix-growing live answer refreshes in place
 
@@ -190,7 +190,7 @@ still keep their editors.
 - **AND** the editor is not constructed as a brand-new editor from the full joined text
 
 > test: code
-> - crates/duckboard/src/area/interaction.rs:1962
+> - crates/duckboard/src/area/interaction.rs:2328
 
 ### Scenario: Block list reshape uses full rebuild for affected indices
 
@@ -205,7 +205,7 @@ still keep their editors.
 - **AND** any earlier block whose lines are unchanged keeps its existing editor
 
 > test: code
-> - crates/duckboard/src/area/interaction.rs:2001
+> - crates/duckboard/src/area/interaction.rs:2367
 
 ## Requirement: Hybrid layout reuse
 
@@ -262,7 +262,7 @@ answer draft into the session’s messages before the tool is recorded.
   draft
 
 > test: code
-> - crates/duckboard/src/area/interaction.rs:1667
+> - crates/duckboard/src/area/interaction.rs:2029
 
 ### Scenario: Answer after reasoning replaces the live draft
 
@@ -273,7 +273,7 @@ answer draft into the session’s messages before the tool is recorded.
 - **AND** the live answer draft does not retain the first body
 
 > test: code
-> - crates/duckboard/src/area/interaction.rs:1685
+> - crates/duckboard/src/area/interaction.rs:2047
 
 ### Scenario: Tool use commits the open answer draft
 
@@ -283,7 +283,7 @@ answer draft into the session’s messages before the tool is recorded.
 - **AND** the live answer draft is empty
 
 > test: code
-> - crates/duckboard/src/area/interaction.rs:1713
+> - crates/duckboard/src/area/interaction.rs:2075
 
 ## Requirement: Stream UI tick need
 
@@ -304,7 +304,7 @@ materialize SHALL NOT need the stream UI tick.
 - **THEN** the session needs the stream UI tick
 
 > test: code
-> - crates/duckboard/src/area/interaction.rs:1532
+> - crates/duckboard/src/area/interaction.rs:1893
 
 ### Scenario: Idle awaiting without deferred materialize does not need the stream UI tick
 
@@ -314,7 +314,7 @@ materialize SHALL NOT need the stream UI tick.
 - **THEN** the session does not need the stream UI tick
 
 > test: code
-> - crates/duckboard/src/area/interaction.rs:1547
+> - crates/duckboard/src/area/interaction.rs:1908
 
 ### Scenario: Awaiting with deferred pure content on stick-to-bottom needs the stream UI tick
 
@@ -324,4 +324,4 @@ materialize SHALL NOT need the stream UI tick.
 - **THEN** the session needs the stream UI tick
 
 > test: code
-> - crates/duckboard/src/area/interaction.rs:1562
+> - crates/duckboard/src/area/interaction.rs:1923

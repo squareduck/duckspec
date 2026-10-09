@@ -5,6 +5,12 @@ activate lazily on first send; titles and reply suggestions go through the handl
 serialize on the oneshot path, and isolate each oneshot call (N=1). Cancel ends main
 process heat; the next send may re-warm.
 
+Per-chat agent handle owns a main path and a single oneshot path. Main and oneshot
+activate lazily on first send; titles and reply suggestions go through the handle,
+serialize on the oneshot path, and isolate each oneshot call (N=1). Between turns the
+handle forwards what the main path produces. Cancel ends main process heat with or without
+a turn in progress; the next send may re-warm.
+
 ## Requirement: Per-chat handle ownership
 
 Each chat agent worker SHALL expose one main path and one oneshot path bound to that
@@ -22,7 +28,7 @@ handles SHALL NOT share oneshot work with each other.
 - **AND** the result is a plain-text title string
 
 > test: code
-> - crates/duckchat/src/worker.rs:668
+> - crates/duckchat/src/worker.rs:712
 
 ### Scenario: Reply suggestions are requested through the chat handle
 
@@ -32,7 +38,7 @@ handles SHALL NOT share oneshot work with each other.
 - **AND** the result is a list of reply strings
 
 > test: code
-> - crates/duckchat/src/worker.rs:694
+> - crates/duckchat/src/worker.rs:738
 
 ## Requirement: Lazy activation
 
@@ -50,7 +56,7 @@ step.
 - **THEN** the turn completes without requiring a separate pre-warm call
 
 > test: code
-> - crates/duckchat/src/worker.rs:720
+> - crates/duckchat/src/worker.rs:764
 
 ### Scenario: Oneshot after first send needs no separate pre-warm API
 
@@ -59,7 +65,7 @@ step.
 - **THEN** the request completes without a separate pre-warm call from the caller
 
 > test: code
-> - crates/duckchat/src/worker.rs:747
+> - crates/duckchat/src/worker.rs:791
 
 ## Requirement: Oneshot serialization and isolation
 
@@ -80,7 +86,7 @@ history.
 - **AND** the oneshot path did not run the two prompts concurrently
 
 > test: code
-> - crates/duckchat/src/worker.rs:771
+> - crates/duckchat/src/worker.rs:815
 
 ### Scenario: A second oneshot call does not resume the prior oneshot session
 
@@ -89,15 +95,12 @@ history.
 - **THEN** the second call does not resume the prior oneshot conversation
 
 > test: code
-> - crates/duckchat/src/worker.rs:808
+> - crates/duckchat/src/worker.rs:852
 
 ## Requirement: Cancel and re-warm
 
-Cancelling an in-flight main turn SHALL end main process heat for that handle. A
-subsequent turn on the same handle SHALL still be able to run (re-warm is allowed). Cancel
-SHALL NOT be required to tear down the oneshot path.
-
-> test: code
+Cancel always ends main heat, with or without a turn in progress. It leaves the oneshot
+path alone, and the handle can still run later turns.
 
 ### Scenario: After cancel, a later turn on the same handle can complete
 
@@ -106,7 +109,17 @@ SHALL NOT be required to tear down the oneshot path.
 - **THEN** the later turn can complete
 
 > test: code
-> - crates/duckchat/src/worker.rs:845
+> - crates/duckchat/src/worker.rs:889
+
+### Scenario: Cancel with no turn in progress ends main heat
+
+- **GIVEN** a chat agent handle whose main path is hot and has no turn in progress
+- **WHEN** the handle is cancelled
+- **THEN** main process heat ends
+- **AND** a later turn on that handle can complete
+
+> test: code
+> - crates/duckchat/src/worker.rs:958
 
 ## Requirement: Cold-capable harnesses
 
@@ -124,7 +137,7 @@ process.
 - **THEN** the request completes with a plain-text title string
 
 > test: code
-> - crates/duckchat/src/worker.rs:887
+> - crates/duckchat/src/worker.rs:990
 
 ## Requirement: Oneshot call budget and recovery
 
@@ -148,7 +161,7 @@ path.
 - **AND** the call does not remain in flight indefinitely past the budget
 
 > test: code
-> - crates/duckchat/src/worker.rs:915
+> - crates/duckchat/src/worker.rs:1018
 
 ### Scenario: Later oneshot succeeds after prior oneshot failure
 
@@ -158,4 +171,23 @@ path.
 - **THEN** that subsequent call can complete with a result
 
 > test: code
-> - crates/duckchat/src/worker.rs:972
+> - crates/duckchat/src/worker.rs:1075
+
+## Requirement: Between-turn delivery
+
+The handle keeps forwarding main-path events after a turn completes, so session-scoped
+work reaches the chat without waiting for the next send. A harness that produces no such
+events forwards nothing.
+
+> test: code
+
+### Scenario: A main-path event produced while no turn runs reaches the chat
+
+- **GIVEN** a chat agent handle whose last turn has completed
+- **AND** no turn in progress
+- **WHEN** the main path produces an event
+- **THEN** the event is delivered on the chat's event channel
+- **AND** no turn is started to deliver it
+
+> test: code
+> - crates/duckchat/src/worker.rs:931

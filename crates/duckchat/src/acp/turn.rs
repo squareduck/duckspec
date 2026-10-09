@@ -47,8 +47,21 @@ pub struct AcpTurn {
     /// in-memory peer instead of a live process.
     child: Option<Child>,
     writer: Writer,
-    reader: Reader,
+    /// Whole messages from the reader pump, delivered whether or not a request
+    /// is waiting for one.
+    inbox: mpsc::UnboundedReceiver<Inbound>,
+    /// Set once the pump reported the agent's stdout closed.
+    closed: bool,
     next_id: u64,
+}
+
+/// What the reader pump hands to the client: one whole JSON-RPC message, a
+/// line that looked like a message but did not parse, or the end of the
+/// stream.
+enum Inbound {
+    Message(Value),
+    Malformed(String),
+    Closed,
 }
 
 /// Parsed `initialize` handshake result: whether the agent can resume sessions,
@@ -95,12 +108,24 @@ impl AcpTurn {
     /// Wrap an existing transport without a live child (tests / scripted peers).
     #[cfg(test)]
     pub(crate) fn from_transport(writer: Writer, reader: Reader) -> Self {
+        Self::new(None, writer, reader)
+    }
+
+    /// Wrap a transport and start its reader pump. Needs a running tokio
+    /// runtime.
+    fn new(child: Option<Child>, writer: Writer, reader: Reader) -> Self {
         Self {
-            child: None,
+            child,
             writer,
-            reader,
+            inbox: spawn_reader_pump(reader),
+            closed: false,
             next_id: 1,
         }
+    }
+
+    /// True once the agent's stdout has closed.
+    pub(crate) fn closed(&self) -> bool {
+        self.closed
     }
 
     /// True when the child is still running. Childless test peers are always
@@ -141,12 +166,11 @@ impl AcpTurn {
             .take()
             .ok_or_else(|| Error::Process("no stdout on agent subprocess".into()))?;
 
-        Ok(Self {
-            child: Some(child),
-            writer: Box::pin(stdin),
-            reader: Box::pin(BufReader::new(stdout)),
-            next_id: 1,
-        })
+        Ok(Self::new(
+            Some(child),
+            Box::pin(stdin),
+            Box::pin(BufReader::new(stdout)),
+        ))
     }
 
     /// Run the `initialize` handshake, returning the agent's resume capability
@@ -321,6 +345,46 @@ impl AcpTurn {
                 .and_then(|v| v.as_str())
                 .map(str::to_string),
         })
+    }
+
+    /// Wait for the next event the agent sends while no turn runs. Updates map
+    /// through [`map_update`]; agent→client requests are completed without host
+    /// UI; the agent's stdout closing yields [`AgentEvent::ProcessEnded`].
+    ///
+    /// Cancel-safe while waiting for a message: dropping the future loses
+    /// nothing, since whole messages queue in the inbox.
+    pub(crate) async fn next_idle_event(
+        &mut self,
+        context_window: Option<usize>,
+    ) -> Option<AgentEvent> {
+        loop {
+            let msg = match self.read_message().await {
+                Ok(msg) => msg,
+                Err(Error::Protocol(m)) if self.closed => {
+                    tracing::debug!(reason = %m, "agent closed while idle");
+                    return Some(AgentEvent::ProcessEnded);
+                }
+                // A malformed line is not a message; keep listening.
+                Err(_) => continue,
+            };
+            match (msg.get("method").and_then(Value::as_str), msg.get("id")) {
+                (Some(method), Some(req_id)) => {
+                    let params = msg.get("params").cloned().unwrap_or(Value::Null);
+                    let _ = self
+                        .auto_complete_agent_request(req_id.clone(), method, &params)
+                        .await;
+                }
+                (Some("session/update"), None) => {
+                    if let Some(event) = msg
+                        .get("params")
+                        .and_then(|p| map_update(p, context_window))
+                    {
+                        return Some(event);
+                    }
+                }
+                _ => {}
+            }
+        }
     }
 
     /// Best-effort cancel: kill the agent child.
@@ -516,26 +580,54 @@ impl AcpTurn {
     }
 
     async fn read_message(&mut self) -> Result<Value, Error> {
-        loop {
-            let mut line = String::new();
-            let n = self.reader.read_line(&mut line).await?;
-            if n == 0 {
-                return Err(Error::Protocol("agent closed the connection".into()));
+        match self.inbox.recv().await {
+            Some(Inbound::Message(msg)) => Ok(msg),
+            Some(Inbound::Malformed(err)) => Err(Error::Protocol(err)),
+            Some(Inbound::Closed) | None => {
+                self.closed = true;
+                Err(Error::Protocol("agent closed the connection".into()))
             }
-            let trimmed = line.trim_end();
-            // Blank lines and non-object noise on the agent stdout pipe
-            // (progress, leaked tool chatter, shell banner) are not JSON-RPC.
-            // Skip them rather than failing the turn — agents occasionally
-            // pollute NDJSON. Real messages are always a single `{…}` object.
-            if trimmed.is_empty() || !trimmed.starts_with('{') {
-                continue;
-            }
-            return serde_json::from_str(trimmed).map_err(|e| {
-                let preview = truncate_for_error(trimmed, 120);
-                Error::Protocol(format!("malformed json-rpc line: {e}; line={preview}"))
-            });
         }
     }
+}
+
+/// Read the agent's stdout on its own task and queue whole messages. A line is
+/// only handed on once complete, so a message that arrives in slow pieces is
+/// never split or lost by a consumer that gives up waiting.
+fn spawn_reader_pump(mut reader: Reader) -> mpsc::UnboundedReceiver<Inbound> {
+    let (tx, rx) = mpsc::unbounded_channel();
+    tokio::spawn(async move {
+        let mut line = String::new();
+        loop {
+            line.clear();
+            let inbound = match reader.read_line(&mut line).await {
+                Ok(0) | Err(_) => Inbound::Closed,
+                Ok(_) => {
+                    let trimmed = line.trim_end();
+                    // Blank lines and non-object noise on the agent stdout pipe
+                    // (progress, leaked tool chatter, shell banner) are not
+                    // JSON-RPC. Skip them rather than failing the turn — agents
+                    // occasionally pollute NDJSON. Real messages are always a
+                    // single `{…}` object.
+                    if trimmed.is_empty() || !trimmed.starts_with('{') {
+                        continue;
+                    }
+                    match serde_json::from_str(trimmed) {
+                        Ok(msg) => Inbound::Message(msg),
+                        Err(e) => Inbound::Malformed(format!(
+                            "malformed json-rpc line: {e}; line={}",
+                            truncate_for_error(trimmed, 120)
+                        )),
+                    }
+                }
+            };
+            let closed = matches!(inbound, Inbound::Closed);
+            if tx.send(inbound).is_err() || closed {
+                break;
+            }
+        }
+    });
+    rx
 }
 
 /// Shorten a bad stdout line for inclusion in a protocol error message.
@@ -937,12 +1029,10 @@ mod tests {
     /// what the client writes. No live process is involved.
     fn scripted(responses: &str) -> (AcpTurn, Arc<Mutex<Vec<u8>>>) {
         let written = Arc::new(Mutex::new(Vec::new()));
-        let turn = AcpTurn {
-            child: None,
-            writer: Box::pin(CaptureWriter(written.clone())),
-            reader: Box::pin(BufReader::new(Cursor::new(responses.as_bytes().to_vec()))),
-            next_id: 1,
-        };
+        let turn = AcpTurn::from_transport(
+            Box::pin(CaptureWriter(written.clone())),
+            Box::pin(BufReader::new(Cursor::new(responses.as_bytes().to_vec()))),
+        );
         (turn, written)
     }
 
@@ -987,6 +1077,34 @@ mod tests {
 
         let sid = turn.open(None, Path::new("/proj")).await.unwrap();
         assert_eq!(sid, "after-noise");
+    }
+
+    /// @spec harness/acp-client Out-of-turn updates: A message arriving in pieces is delivered whole
+    #[tokio::test]
+    async fn message_arriving_in_pieces_is_delivered_whole() {
+        let (client, server) = tokio::io::duplex(1024);
+        let (client_read, client_write) = tokio::io::split(client);
+        let (_server_read, mut server_write) = tokio::io::split(server);
+        let mut turn = AcpTurn::from_transport(
+            Box::pin(client_write),
+            Box::pin(BufReader::new(client_read)),
+        );
+
+        // Pauses longer than the client's cancel-poll interval between pieces.
+        tokio::spawn(async move {
+            for piece in [
+                "{\"jsonrpc\":\"2.0\",",
+                "\"id\":1,\"result\":",
+                "{\"sessionId\":\"sess-slow\"}}\n",
+            ] {
+                tokio::time::sleep(Duration::from_millis(80)).await;
+                server_write.write_all(piece.as_bytes()).await.unwrap();
+                server_write.flush().await.unwrap();
+            }
+        });
+
+        let sid = turn.open(None, Path::new("/proj")).await.unwrap();
+        assert_eq!(sid, "sess-slow");
     }
 
     #[tokio::test]

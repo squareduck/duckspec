@@ -19,7 +19,7 @@ sessions. An exploration loaded without an archive stamp SHALL be treated as liv
 - **THEN** it has no archive stamp
 
 > test: code
-> - crates/duckboard/src/chat_store.rs:1452
+> - crates/duckboard/src/chat_store.rs:1839
 
 ### Scenario: Archiving stamps archive time and keeps chats
 
@@ -29,7 +29,7 @@ sessions. An exploration loaded without an archive stamp SHALL be treated as liv
 - **AND** its chat sessions remain available under its scope
 
 > test: code
-> - crates/duckboard/src/chat_store.rs:1460
+> - crates/duckboard/src/chat_store.rs:1847
 
 ### Scenario: Missing stamp loads as live
 
@@ -38,7 +38,7 @@ sessions. An exploration loaded without an archive stamp SHALL be treated as liv
 - **THEN** that exploration is treated as live
 
 > test: code
-> - crates/duckboard/src/chat_store.rs:1486
+> - crates/duckboard/src/chat_store.rs:1873
 
 ## Requirement: Live list membership
 
@@ -56,7 +56,7 @@ listed.
 - **THEN** that exploration does not appear on those lists
 
 > test: code
-> - crates/duckboard/src/area/change.rs:2641
+> - crates/duckboard/src/area/change.rs:2644
 
 ### Scenario: Live non–idea-owned exploration remains on live lists
 
@@ -65,7 +65,7 @@ listed.
 - **THEN** that exploration appears on those lists
 
 > test: code
-> - crates/duckboard/src/area/change.rs:2650
+> - crates/duckboard/src/area/change.rs:2653
 
 ## Requirement: Hover control by state
 
@@ -84,7 +84,7 @@ has sessions, and SHALL commit on the first activation when it has none.
 - **AND** its chat sessions remain available under its scope
 
 > test: code
-> - crates/duckboard/src/area/change.rs:2661
+> - crates/duckboard/src/area/change.rs:2664
 
 ### Scenario: Archived exploration hover control removes
 
@@ -95,7 +95,7 @@ has sessions, and SHALL commit on the first activation when it has none.
 - **AND** its chat sessions are deleted
 
 > test: code
-> - crates/duckboard/src/area/change.rs:2708
+> - crates/duckboard/src/area/change.rs:2711
 
 ### Scenario: Remove with sessions requires arm then commit
 
@@ -105,7 +105,7 @@ has sessions, and SHALL commit on the first activation when it has none.
 - **AND** a second activation of the control removes it
 
 > test: code
-> - crates/duckboard/src/area/change.rs:2756
+> - crates/duckboard/src/area/change.rs:2759
 
 ### Scenario: Remove with no sessions commits without arm
 
@@ -114,4 +114,4 @@ has sessions, and SHALL commit on the first activation when it has none.
 - **THEN** the exploration is no longer retained
 
 > test: code
-> - crates/duckboard/src/area/change.rs:2812
+> - crates/duckboard/src/area/change.rs:2815

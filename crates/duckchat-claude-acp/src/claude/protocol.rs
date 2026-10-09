@@ -8,8 +8,28 @@ pub struct ProtocolMsg {
     #[serde(rename = "type")]
     pub type_: String,
     #[serde(default)]
-    #[allow(dead_code)]
     pub subtype: Option<String>,
+    /// Set on output produced inside a subagent (text, thinking, tool calls).
+    #[serde(default)]
+    pub parent_tool_use_id: Option<String>,
+    // system task lines (`task_started`, `task_progress`, `task_updated`,
+    // `task_notification`)
+    #[serde(default)]
+    pub task_id: Option<String>,
+    #[serde(default)]
+    pub tool_use_id: Option<String>,
+    #[serde(default)]
+    pub description: Option<String>,
+    #[serde(default)]
+    pub last_tool_name: Option<String>,
+    /// Read as strings through [`ProtocolMsg::status`] / [`ProtocolMsg::summary`]
+    /// so an unexpected shape never drops the whole line.
+    #[serde(default)]
+    status: Option<serde_json::Value>,
+    #[serde(default)]
+    summary: Option<serde_json::Value>,
+    #[serde(default)]
+    pub patch: Option<serde_json::Value>,
     // stream_event
     pub event: Option<StreamEvent>,
     // assistant / tool_result / user
@@ -78,6 +98,31 @@ impl ProtocolMsg {
     /// Session id if present on this line (system init or result).
     pub fn session_id(&self) -> Option<&str> {
         self.session_id.as_deref()
+    }
+
+    pub fn status(&self) -> Option<&str> {
+        self.status.as_ref().and_then(|v| v.as_str())
+    }
+
+    pub fn summary(&self) -> Option<&str> {
+        self.summary.as_ref().and_then(|v| v.as_str())
+    }
+
+    /// The `system` task subtype, when this line is a task line.
+    pub fn task_subtype(&self) -> Option<&str> {
+        if self.type_ != "system" {
+            return None;
+        }
+        self.subtype.as_deref().filter(|s| s.starts_with("task_"))
+    }
+
+    /// Content of the main agent's turn, as opposed to system and task lines
+    /// or a subagent's output.
+    pub fn is_turn_output(&self) -> bool {
+        matches!(
+            self.type_.as_str(),
+            "stream_event" | "assistant" | "user" | "tool_result"
+        ) && self.parent_tool_use_id.is_none()
     }
 
     pub fn is_result(&self) -> bool {

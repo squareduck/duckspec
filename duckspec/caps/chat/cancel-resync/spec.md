@@ -6,11 +6,8 @@ history and the visible transcript stay in agreement.
 
 ## Requirement: Draft capture on cancellation
 
-When a turn ends by user cancellation, the session SHALL record the answer text the
-transcript keeps for that turn as its unsynced draft, including deltas that arrive between
-the cancel request and the turn's end. Cancellation with an empty in-flight draft SHALL
-leave no unsynced draft: text already committed at tool boundaries is recorded by the
-agent runtime and needs no resync.
+Only answer text from the user's turn that the agent runtime will never record becomes the
+unsynced draft.
 
 ### Scenario: User cancel captures the in-flight draft
 
@@ -19,7 +16,7 @@ agent runtime and needs no resync.
 - **THEN** the session's unsynced draft equals that draft
 
 > test: code
-> - crates/duckboard/src/area/interaction.rs:1763
+> - crates/duckboard/src/area/interaction.rs:2126
 
 ### Scenario: Deltas arriving after cancel are part of the captured draft
 
@@ -28,7 +25,7 @@ agent runtime and needs no resync.
 - **THEN** the session's unsynced draft includes those deltas
 
 > test: code
-> - crates/duckboard/src/area/interaction.rs:1799
+> - crates/duckboard/src/area/interaction.rs:2162
 
 ### Scenario: Cancellation with no in-flight draft records nothing
 
@@ -38,7 +35,17 @@ agent runtime and needs no resync.
 - **THEN** the session has no unsynced draft
 
 > test: code
-> - crates/duckboard/src/area/interaction.rs:1782
+> - crates/duckboard/src/area/interaction.rs:2145
+
+### Scenario: Notice text is never captured
+
+- **GIVEN** an agent turn whose notice text is streaming
+- **AND** no user turn answer draft in flight
+- **WHEN** the user cancels
+- **THEN** the session has no unsynced draft
+
+> test: code
+> - crates/duckboard/src/area/interaction.rs:1361
 
 ## Requirement: Resync reminder on next send
 
@@ -57,7 +64,7 @@ SHALL clear the unsynced draft without adding a reminder.
 - **THEN** the user's text precedes the unsynced draft in the outgoing prompt
 
 > test: code
-> - crates/duckboard/src/area/interaction.rs:1826
+> - crates/duckboard/src/area/interaction.rs:2189
 
 ### Scenario: The reminder rides only one send
 
@@ -66,7 +73,7 @@ SHALL clear the unsynced draft without adding a reminder.
 - **THEN** only the first outgoing prompt carries the draft
 
 > test: code
-> - crates/duckboard/src/area/interaction.rs:1849
+> - crates/duckboard/src/area/interaction.rs:2212
 
 ### Scenario: A recovery resend carrying transcript history clears the draft without a reminder
 
@@ -76,4 +83,4 @@ SHALL clear the unsynced draft without adding a reminder.
 - **AND** the recovery prompt carries no resync reminder
 
 > test: code
-> - crates/duckboard/src/area/interaction.rs:1866
+> - crates/duckboard/src/area/interaction.rs:2229

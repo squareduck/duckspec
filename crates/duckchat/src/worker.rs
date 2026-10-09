@@ -253,7 +253,29 @@ fn spawn_worker_with_oneshot_budget<P: Provider + 'static>(
         let mut session_id: Option<String> = None;
         let mut first_turn = true;
 
-        while let Some(cmd) = cmd_rx.recv().await {
+        loop {
+            // Commands first, so a queued turn still starts (and clears a
+            // stale cancel) before an idle cancel is acted on.
+            let cmd = tokio::select! {
+                biased;
+                cmd = cmd_rx.recv() => match cmd {
+                    Some(cmd) => cmd,
+                    None => break,
+                },
+                _ = cancel.cancelled() => {
+                    // Cancel with no turn running ends main heat.
+                    pending_choices.cancel_all();
+                    main.shutdown().await;
+                    cancel.reset();
+                    continue;
+                }
+                Some(event) = main.next_idle_event() => {
+                    if events.send(event).await.is_err() {
+                        break;
+                    }
+                    continue;
+                }
+            };
             match cmd {
                 AgentCommand::RunTurn(mut req) => {
                     cancel.reset();
@@ -413,6 +435,8 @@ mod tests {
         hang_released: Arc<AtomicBool>,
         /// When true, the first oneshot `prompt` hangs until dropped (budget timeout).
         hang_first_oneshot: bool,
+        /// Events the fake main runtime reports while no turn runs.
+        idle_events: Arc<Mutex<Option<mpsc::UnboundedReceiver<AgentEvent>>>>,
     }
 
     impl FakeProvider {
@@ -422,6 +446,7 @@ mod tests {
                 hang_first_turn: None,
                 hang_released: Arc::new(AtomicBool::new(false)),
                 hang_first_oneshot: false,
+                idle_events: Arc::default(),
             }
         }
 
@@ -431,6 +456,7 @@ mod tests {
                 hang_first_turn: Some(hang),
                 hang_released: Arc::new(AtomicBool::new(false)),
                 hang_first_oneshot: false,
+                idle_events: Arc::default(),
             }
         }
 
@@ -440,7 +466,16 @@ mod tests {
                 hang_first_turn: None,
                 hang_released: Arc::new(AtomicBool::new(false)),
                 hang_first_oneshot: true,
+                idle_events: Arc::default(),
             }
+        }
+
+        /// Channel the test pushes idle main-path events into.
+        fn with_idle_events(log: Arc<FakeLog>) -> (Self, mpsc::UnboundedSender<AgentEvent>) {
+            let (tx, rx) = mpsc::unbounded_channel();
+            let mut provider = Self::new(log);
+            provider.idle_events = Arc::new(Mutex::new(Some(rx)));
+            (provider, tx)
         }
     }
 
@@ -450,6 +485,7 @@ mod tests {
         hang_released: Arc<AtomicBool>,
         turn_count: usize,
         hot: bool,
+        idle_events: Option<mpsc::UnboundedReceiver<AgentEvent>>,
     }
 
     struct FakeOneshotRuntime {
@@ -516,6 +552,13 @@ mod tests {
                 .clone()
                 .unwrap_or_else(|| format!("sess-{}", self.turn_count));
             Ok(TurnOutcome { session_id: sid })
+        }
+
+        async fn next_idle_event(&mut self) -> Option<AgentEvent> {
+            match self.idle_events.as_mut() {
+                Some(rx) => rx.recv().await,
+                None => std::future::pending().await,
+            }
         }
 
         async fn shutdown(&mut self) {
@@ -617,6 +660,7 @@ mod tests {
                 hang_released: self.hang_released.clone(),
                 turn_count: 0,
                 hot: false,
+                idle_events: self.idle_events.lock().unwrap().take(),
             })
         }
 
@@ -881,6 +925,65 @@ mod tests {
             .await
             .expect("oneshot after main cancel");
         assert!(!title.is_empty());
+        handle.shutdown();
+    }
+
+    // @spec harness/warm-runtime Between-turn delivery: A main-path event produced while no turn runs reaches the chat
+    #[tokio::test]
+    async fn main_path_event_while_idle_reaches_the_chat() {
+        let log = Arc::new(FakeLog::default());
+        let (provider, idle) = FakeProvider::with_idle_events(log.clone());
+        let (tx, mut rx) = mpsc::channel(16);
+        let handle = spawn_worker(provider, std::env::temp_dir(), tx, None);
+
+        handle.send_prompt("hello".into());
+        drain_until_turn_complete(&mut rx).await;
+
+        idle.send(AgentEvent::AgentTurnStarted).unwrap();
+        let event = timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .expect("idle event delivered");
+        assert!(
+            matches!(event, Some(AgentEvent::AgentTurnStarted)),
+            "{event:?}"
+        );
+        assert_eq!(
+            log.main_turns.load(Ordering::SeqCst),
+            1,
+            "no turn started to deliver it"
+        );
+        handle.shutdown();
+    }
+
+    // @spec harness/warm-runtime Cancel and re-warm: Cancel with no turn in progress ends main heat
+    #[tokio::test]
+    async fn cancel_with_no_turn_ends_main_heat() {
+        let log = Arc::new(FakeLog::default());
+        let (tx, mut rx) = mpsc::channel(16);
+        let handle = spawn_worker(
+            FakeProvider::new(log.clone()),
+            std::env::temp_dir(),
+            tx,
+            None,
+        );
+
+        handle.send_prompt("hello".into());
+        drain_until_turn_complete(&mut rx).await;
+        assert_eq!(log.main_shutdown.load(Ordering::SeqCst), 0);
+
+        handle.cancel();
+        timeout(Duration::from_secs(2), async {
+            while log.main_shutdown.load(Ordering::SeqCst) == 0 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("idle cancel shuts down the main runtime");
+
+        // A later turn on the same handle completes.
+        handle.send_prompt("again".into());
+        drain_until_turn_complete(&mut rx).await;
+        assert_eq!(log.main_turns.load(Ordering::SeqCst), 2);
         handle.shutdown();
     }
 

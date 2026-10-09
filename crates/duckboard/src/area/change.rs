@@ -2304,6 +2304,7 @@ mod breadcrumb_tests {
             content: vec![crate::chat_store::ContentBlock::Text("hi".into())],
             timestamp: String::new(),
             is_priming: false,
+            notice: false,
         });
         ax.agent_default_prompts = vec!["would show if eligible".into()];
         ix.sessions.push(ax);
@@ -2379,6 +2380,7 @@ mod breadcrumb_tests {
             content: vec![crate::chat_store::ContentBlock::Text("done".into())],
             timestamp: String::new(),
             is_priming: false,
+            notice: false,
         });
         ax.agent_default_prompts = vec!["most likely".into(), "alt".into()];
         ax.fast_response = fast_response::from_oneshot_hints(ax.agent_default_prompts.clone());
@@ -2413,6 +2415,7 @@ mod breadcrumb_tests {
             content: vec![crate::chat_store::ContentBlock::Text("done".into())],
             timestamp: String::new(),
             is_priming: false,
+            notice: false,
         });
         ax.agent_default_prompts = vec!["yes".into(), "no".into(), "maybe".into()];
         ax.refresh_next_actions(true);

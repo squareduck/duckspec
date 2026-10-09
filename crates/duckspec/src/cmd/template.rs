@@ -152,7 +152,11 @@ Do stuff.
 
         let empty_before = read_hook_content(tmp.path(), "step", "before");
         assert!(empty_before.is_none(), "whitespace-only file is absent");
-        let empty = apply_hooks(TEMPLATE_WITH_HOOK_PLACEHOLDERS, empty_before.as_deref(), None);
+        let empty = apply_hooks(
+            TEMPLATE_WITH_HOOK_PLACEHOLDERS,
+            empty_before.as_deref(),
+            None,
+        );
         assert!(!empty.contains("## Before write"));
         assert!(!empty.contains("## After write"));
     }

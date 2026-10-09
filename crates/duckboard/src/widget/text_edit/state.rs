@@ -32,6 +32,10 @@ pub enum BlockKind {
     UserChoiceQuestion,
     /// Settled mid-turn answer chip (host display).
     UserChoiceAnswer,
+    /// Background task line; opens to its summary.
+    Task,
+    /// A turn the harness started on its own — collapsible, secondary.
+    Notice,
 }
 
 /// A content block within a block-aware editor.
@@ -72,8 +76,8 @@ pub fn block_kind_bg(kind: BlockKind) -> Color {
     match kind {
         BlockKind::User => theme::chat_bg_user(),
         BlockKind::Assistant => theme::chat_bg_assistant(),
-        BlockKind::Reasoning => theme::chat_bg_system(),
-        BlockKind::Activity | BlockKind::ToolUse => theme::chat_bg_tool_use(),
+        BlockKind::Reasoning | BlockKind::Notice => theme::chat_bg_system(),
+        BlockKind::Activity | BlockKind::ToolUse | BlockKind::Task => theme::chat_bg_tool_use(),
         BlockKind::ToolResult => theme::chat_bg_tool_result(),
         BlockKind::System => theme::chat_bg_system(),
         BlockKind::UserChoiceQuestion => theme::bg_chat_area(),
@@ -118,8 +122,12 @@ pub(crate) fn block_header_color(kind: BlockKind) -> Color {
     match kind {
         BlockKind::User => theme::accent(),
         BlockKind::Assistant => theme::text_secondary(),
-        // Thinking and Activity share muted secondary-header ink.
-        BlockKind::Reasoning | BlockKind::Activity | BlockKind::ToolUse => theme::text_muted(),
+        // Thinking, Activity, Task and Notice share muted secondary-header ink.
+        BlockKind::Reasoning
+        | BlockKind::Activity
+        | BlockKind::ToolUse
+        | BlockKind::Task
+        | BlockKind::Notice => theme::text_muted(),
         BlockKind::ToolResult => theme::text_secondary(),
         BlockKind::System => theme::text_muted(),
         BlockKind::UserChoiceQuestion | BlockKind::UserChoiceAnswer => theme::text_secondary(),

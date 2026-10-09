@@ -4,14 +4,15 @@ The Claude harness drives Claude Code through an owned ACP agent child over the 
 `claude` CLI: the official process starts on the first user prompt (not at open), sessions
 bind Claude's native ids for resume, the main path keeps a duplex-hot Claude process when
 possible after that bind, and the agent streams profile-compatible `session/update`
-notifications (text, tools, and thinking) for the shared ACP client.
+notifications (text, tools, thinking, and background tasks) for the shared ACP client.
 
 The Claude harness drives Claude Code through an owned ACP agent child over the official
 `claude` CLI: the official process starts on the first user prompt (not at open), sessions
 bind Claude's native ids for resume, the main path keeps a duplex-hot Claude process after
 that bind while the prompt's model and effort still match, the agent advertises the Claude
 Code catalog on initialize, and the agent streams profile-compatible `session/update`
-notifications (text, tools, and thinking) for the shared ACP client.
+notifications for the shared ACP client — including Claude's background tasks and the
+turns Claude starts on its own between prompts.
 
 ## Requirement: Owned ACP agent over official Claude CLI
 
@@ -59,7 +60,7 @@ Claude Code native session id.
 - **THEN** the open completes without starting the official `claude` process
 
 > test: code
-> - crates/duckchat-claude-acp/src/agent.rs:756
+> - crates/duckchat-claude-acp/src/agent.rs:919
 
 ### Scenario: A turn without a prior session opens a new session and surfaces Claude's native session id
 
@@ -69,7 +70,7 @@ Claude Code native session id.
 - **AND** it surfaces Claude Code's native session id
 
 > test: code
-> - crates/duckchat-claude-acp/src/agent.rs:793
+> - crates/duckchat-claude-acp/src/agent.rs:1034
 
 ### Scenario: A turn with a prior Claude session id resumes that id
 
@@ -78,7 +79,7 @@ Claude Code native session id.
 - **THEN** it opens the session by resuming that same id
 
 > test: code
-> - crates/duckchat-claude-acp/src/agent.rs:831
+> - crates/duckchat-claude-acp/src/agent.rs:1073
 
 ## Requirement: Duplex main heat
 
@@ -96,7 +97,7 @@ was spawned with this prompt's model and effort.
 - **AND** it opens the session by resuming that id
 
 > test: code
-> - crates/duckchat-claude-acp/src/agent.rs:938
+> - crates/duckchat-claude-acp/src/agent.rs:1187
 
 ### Scenario: Hot process follows the prompt's model and effort
 
@@ -115,8 +116,8 @@ was spawned with this prompt's model and effort.
   has none
 
 > test: code
-> - crates/duckchat-claude-acp/src/agent.rs:1076
-> - crates/duckchat-claude-acp/src/agent.rs:884
+> - crates/duckchat-claude-acp/src/agent.rs:1129
+> - crates/duckchat-claude-acp/src/agent.rs:1305
 
 ### Scenario: A model or effort change during an in-flight turn does not cancel that turn
 
@@ -125,7 +126,7 @@ was spawned with this prompt's model and effort.
 - **THEN** that turn is not cancelled
 
 > test: code
-> - crates/duckchat-claude-acp/src/agent.rs:1219
+> - crates/duckchat-claude-acp/src/agent.rs:1699
 
 ### Scenario: A title or reply oneshot leaves the main hot process in place
 
@@ -135,16 +136,22 @@ was spawned with this prompt's model and effort.
 - **AND** the oneshot does not pass an effort flag
 
 > test: code
-> - crates/duckchat-claude-acp/src/agent.rs:1302
+> - crates/duckchat-claude-acp/src/agent.rs:1785
+
+### Scenario: A respawn reports its running tasks as cancelled before ending the process
+
+- **GIVEN** a duplex-hot Claude process with tasks that started and have not finished
+- **WHEN** a main prompt changes the model or effort
+- **THEN** the agent emits a cancelled task update for each of those tasks
+- **AND** only then kills the process and resumes the same native session id
+
+> test: code
+> - crates/duckchat-claude-acp/src/agent.rs:1388
 
 ## Requirement: Profile-compatible event emission
 
-The Claude ACP agent SHALL emit profile `session/update` notifications so the shared ACP
-client can map them to neutral agent events: assistant text as content updates, Claude
-thinking as thought updates, and a tool invocation as a tool-use update followed by a
-completed result update sharing the same call id. While a turn is in progress, the agent
-SHALL deliver those profile updates to the host as they become available from Claude,
-rather than only after the turn has completed.
+Claude's stream is translated into the shared dialect profile as it arrives, so one client
+mapper serves every harness. Subagent work is represented only by its task.
 
 > test: code
 
@@ -155,7 +162,7 @@ rather than only after the turn has completed.
 - **THEN** it emits profile assistant message chunks for that text
 
 > test: code
-> - crates/duckchat-claude-acp/src/claude/map.rs:158
+> - crates/duckchat-claude-acp/src/claude/map.rs:202
 
 ### Scenario: Claude thinking surfaces as profile thought chunks
 
@@ -164,7 +171,7 @@ rather than only after the turn has completed.
 - **THEN** it emits profile thought chunks for that thinking
 
 > test: code
-> - crates/duckchat-claude-acp/src/claude/map.rs:176
+> - crates/duckchat-claude-acp/src/claude/map.rs:220
 
 ### Scenario: Profile updates are delivered to the host before the turn completes
 
@@ -177,7 +184,7 @@ rather than only after the turn has completed.
   prompt result
 
 > test: code
-> - crates/duckchat-claude-acp/src/agent.rs:1013
+> - crates/duckchat-claude-acp/src/agent.rs:1260
 
 ### Scenario: A Claude tool call surfaces as profile tool use then result
 
@@ -191,7 +198,34 @@ rather than only after the turn has completed.
   tool output
 
 > test: code
-> - crates/duckchat-claude-acp/src/claude/map.rs:194
+> - crates/duckchat-claude-acp/src/claude/map.rs:291
+
+### Scenario: Claude task lines surface as task updates across the task's life
+
+- **GIVEN** Claude reporting a task as started, then progressing, then finished
+
+- **WHEN** the agent translates those lines for the ACP client
+
+- **THEN** the start emits a running task update with the task's title and parent tool
+  call
+
+- **AND** the progress emits a running task update carrying the progress text
+
+- **AND** a completed notification emits a completed task update carrying its summary
+
+- **AND** a stopped or killed notification emits a cancelled task update
+
+> test: code
+> - crates/duckchat-claude-acp/src/claude/map.rs:248
+
+### Scenario: Subagent output is not emitted as main content
+
+- **GIVEN** Claude text, thinking, and tool calls that carry a parent tool use id
+- **WHEN** the agent translates those lines for the ACP client
+- **THEN** no profile update is emitted for them
+
+> test: code
+> - crates/duckchat-claude-acp/src/claude/map.rs:277
 
 ## Requirement: Agent binary discovery
 
@@ -349,7 +383,7 @@ required to use this preferred oneshot model (session model selection is separat
 - **THEN** it selects the preferred oneshot model
 
 > test: code
-> - crates/duckchat/src/acp/runtime.rs:1145
+> - crates/duckchat/src/acp/runtime.rs:1370
 
 ### Scenario: Oneshot model falls back when preferred is absent
 
@@ -361,7 +395,7 @@ required to use this preferred oneshot model (session model selection is separat
 - **THEN** it selects another advertised model rather than failing
 
 > test: code
-> - crates/duckchat/src/acp/runtime.rs:1161
+> - crates/duckchat/src/acp/runtime.rs:1386
 
 ## Requirement: Model discovery
 
@@ -451,3 +485,62 @@ whether that fetch succeeded.
 
 > test: code
 > - crates/duckchat-claude-acp/src/models.rs:476
+
+## Requirement: Between-prompt streaming
+
+Claude's output is read while no prompt is pending, so background work and turns Claude
+starts on its own reach the host without being merged into the user's turns.
+
+> test: code
+
+### Scenario: Output after a prompt's result is forwarded while idle
+
+- **GIVEN** a prompt whose result has been answered
+- **AND** no prompt pending
+- **WHEN** Claude reports a task notification
+- **THEN** the agent emits the matching task update
+- **AND** it does not wait for another prompt to do so
+
+> test: code
+> - crates/duckchat-claude-acp/src/agent.rs:1441
+
+### Scenario: A turn Claude starts on its own is bracketed
+
+- **GIVEN** a duplex-hot Claude process with no prompt pending
+- **WHEN** Claude produces turn output and then a result
+- **THEN** the agent emits agent turn started before that output
+- **AND** emits the output as ordinary profile updates
+- **AND** emits agent turn ended at that result
+
+> test: code
+> - crates/duckchat-claude-acp/src/agent.rs:1529
+
+### Scenario: A prompt arriving during an agent turn waits for that turn
+
+- **GIVEN** a turn Claude started on its own that has not reached its result
+- **WHEN** the parent sends a prompt
+- **THEN** the prompt is written to Claude only after the agent turn's result
+- **AND** the prompt's result is answered at the result of the prompt's own turn
+
+> test: code
+> - crates/duckchat-claude-acp/src/agent.rs:1561
+
+### Scenario: AskUserQuestion during an agent turn is dismissed
+
+- **GIVEN** a turn Claude started on its own
+- **WHEN** Claude issues an AskUserQuestion request
+- **THEN** the agent completes it without accepting the questionnaire
+- **AND** no parent choice is issued
+
+> test: code
+> - crates/duckchat-claude-acp/src/agent.rs:1610
+
+### Scenario: Claude exiting while idle reports process end
+
+- **GIVEN** a duplex-hot Claude process with no prompt pending
+- **WHEN** the `claude` process exits without a cancel
+- **THEN** the agent emits a `process_ended` update
+- **AND** drops duplex heat
+
+> test: code
+> - crates/duckchat-claude-acp/src/agent.rs:1473

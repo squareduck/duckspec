@@ -42,6 +42,8 @@ pub struct AcpMainRuntime {
     working_dir: PathBuf,
     turn: Option<AcpTurn>,
     models: Vec<AcpModel>,
+    /// Window of the model the last turn ran with, for idle usage events.
+    context_window: Option<usize>,
 }
 
 impl AcpMainRuntime {
@@ -52,6 +54,7 @@ impl AcpMainRuntime {
             working_dir,
             turn: None,
             models: Vec::new(),
+            context_window: None,
         }
     }
 
@@ -63,6 +66,7 @@ impl AcpMainRuntime {
             working_dir,
             turn: None,
             models: Vec::new(),
+            context_window: None,
         }
     }
 
@@ -71,6 +75,16 @@ impl AcpMainRuntime {
             turn.cancel().await;
         }
         self.models.clear();
+    }
+
+    /// Drop the child after a failure, telling the host when the agent itself
+    /// went away rather than the turn merely failing.
+    async fn drop_child_reporting(&mut self, events: &mpsc::Sender<AgentEvent>) {
+        let ended = self.turn.as_ref().is_some_and(AcpTurn::closed);
+        self.drop_child().await;
+        if ended {
+            let _ = events.send(AgentEvent::ProcessEnded).await;
+        }
     }
 
     fn clear_if_dead(&mut self) {
@@ -121,7 +135,7 @@ impl MainRuntime for AcpMainRuntime {
                 Ok(sid) => sid,
                 Err(e) => {
                     // I/O / protocol failure leaves us cold for the next attempt.
-                    self.drop_child().await;
+                    self.drop_child_reporting(&events).await;
                     return Err(e);
                 }
             }
@@ -142,6 +156,7 @@ impl MainRuntime for AcpMainRuntime {
             .iter()
             .find(|m| m.id == model)
             .and_then(|m| m.context_window);
+        self.context_window = context_window;
 
         let content = assemble_content_from_request(&req);
         let result = {
@@ -201,10 +216,22 @@ impl MainRuntime for AcpMainRuntime {
                 Err(Error::Cancelled)
             }
             Err(e) => {
-                self.drop_child().await;
+                self.drop_child_reporting(&events).await;
                 Err(e)
             }
         }
+    }
+
+    async fn next_idle_event(&mut self) -> Option<AgentEvent> {
+        let Some(turn) = self.turn.as_mut() else {
+            return std::future::pending().await;
+        };
+        let event = turn.next_idle_event(self.context_window).await;
+        if matches!(event, Some(AgentEvent::ProcessEnded)) {
+            self.turn = None;
+            self.models.clear();
+        }
+        event
     }
 
     async fn shutdown(&mut self) {
@@ -742,6 +769,204 @@ mod tests {
                 ))
             })
         })
+    }
+
+    /// Handle on a scripted peer: push raw lines to the client, read back what
+    /// the client wrote. Dropping `push` closes the peer's stdout.
+    struct PeerControl {
+        push: mpsc::UnboundedSender<Value>,
+        seen: Arc<Mutex<Vec<Value>>>,
+    }
+
+    /// Peer that answers the handshake, session open and prompts (or hangs on
+    /// prompts), and also emits whatever the test pushes, at any time.
+    fn controlled_open(hang_on_prompt: bool) -> (OpenChild, PeerControl) {
+        let (push, push_rx) = mpsc::unbounded_channel::<Value>();
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let seen_peer = Arc::clone(&seen);
+        let push_rx = Arc::new(Mutex::new(Some(push_rx)));
+        let open: OpenChild = Arc::new(move || {
+            let mut push_rx = push_rx.lock().unwrap().take().expect("single spawn");
+            let seen = Arc::clone(&seen_peer);
+            Box::pin(async move {
+                let (client, server) = duplex(16 * 1024);
+                let (server_read, mut server_write) = tokio::io::split(server);
+                let (client_read, client_write) = tokio::io::split(client);
+                tokio::spawn(async move {
+                    let mut reader = BufReader::new(server_read);
+                    let mut line = String::new();
+                    loop {
+                        line.clear();
+                        let reply = tokio::select! {
+                            pushed = push_rx.recv() => match pushed {
+                                Some(msg) => msg,
+                                None => break,
+                            },
+                            read = reader.read_line(&mut line) => {
+                                if matches!(read, Ok(0) | Err(_)) {
+                                    break;
+                                }
+                                let Ok(msg) = serde_json::from_str::<Value>(line.trim()) else {
+                                    continue;
+                                };
+                                seen.lock().unwrap().push(msg.clone());
+                                let id = msg.get("id").cloned().unwrap_or(Value::Null);
+                                match msg.get("method").and_then(Value::as_str) {
+                                    Some("initialize") => json!({
+                                        "jsonrpc": "2.0", "id": id,
+                                        "result": { "protocolVersion": 1 }
+                                    }),
+                                    Some("session/new") => json!({
+                                        "jsonrpc": "2.0", "id": id,
+                                        "result": { "sessionId": "sess-1" }
+                                    }),
+                                    Some("session/prompt") if hang_on_prompt => continue,
+                                    Some("session/prompt") => json!({
+                                        "jsonrpc": "2.0", "id": id,
+                                        "result": { "stopReason": "end_turn" }
+                                    }),
+                                    _ => continue,
+                                }
+                            }
+                        };
+                        if write_line(&mut server_write, &reply).await.is_err() {
+                            break;
+                        }
+                    }
+                });
+                Ok(AcpTurn::from_transport(
+                    Box::pin(client_write),
+                    Box::pin(BufReader::new(client_read)),
+                ))
+            })
+        });
+        (open, PeerControl { push, seen })
+    }
+
+    fn task_update(state: &str) -> Value {
+        json!({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": { "update": {
+                "sessionUpdate": "task", "taskId": "t1", "title": "Build", "state": state
+            } }
+        })
+    }
+
+    async fn run_plain_turn(rt: &mut AcpMainRuntime) {
+        let (tx, _rx) = mpsc::channel(8);
+        rt.run_turn(
+            turn_req(None),
+            tx,
+            CancelToken::new(),
+            crate::event::PendingUserChoices::shared(),
+        )
+        .await
+        .unwrap();
+    }
+
+    /// @spec harness/acp-client Out-of-turn updates: An update sent after a turn completes is delivered while no turn runs
+    #[tokio::test]
+    async fn update_after_a_turn_is_delivered_while_idle() {
+        let (open, control) = controlled_open(false);
+        let mut rt = AcpMainRuntime::with_open(open, std::env::temp_dir());
+        run_plain_turn(&mut rt).await;
+
+        control.push.send(task_update("running")).unwrap();
+
+        // No turn is running and none starts: the event still arrives.
+        let event = tokio::time::timeout(Duration::from_secs(2), rt.next_idle_event())
+            .await
+            .expect("idle event delivered");
+        match event {
+            Some(AgentEvent::TaskUpdate(task)) => assert_eq!(task.id, "t1"),
+            other => panic!("expected TaskUpdate, got {other:?}"),
+        }
+    }
+
+    /// @spec harness/acp-client Out-of-turn updates: An agent request that arrives while idle is completed without host UI
+    #[tokio::test]
+    async fn agent_request_while_idle_is_completed_without_host_ui() {
+        let (open, control) = controlled_open(false);
+        let mut rt = AcpMainRuntime::with_open(open, std::env::temp_dir());
+        run_plain_turn(&mut rt).await;
+
+        control
+            .push
+            .send(json!({
+                "jsonrpc": "2.0", "id": 77, "method": "session/request_permission",
+                "params": { "options": [
+                    { "optionId": "a", "name": "Yes", "kind": "allow_once" }
+                ] }
+            }))
+            .unwrap();
+        control.push.send(task_update("running")).unwrap();
+
+        // The first event out is the task update: the request produced none.
+        let event = tokio::time::timeout(Duration::from_secs(2), rt.next_idle_event())
+            .await
+            .expect("idle event delivered");
+        assert!(
+            matches!(event, Some(AgentEvent::TaskUpdate(_))),
+            "{event:?}"
+        );
+
+        // And the client answered the request itself.
+        let answer = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                let found = control
+                    .seen
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .find(|m| m.get("id") == Some(&json!(77)))
+                    .cloned();
+                if let Some(found) = found {
+                    break found;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("request answered");
+        assert_eq!(answer["result"]["outcome"]["optionId"], "a");
+    }
+
+    /// @spec harness/acp-client Out-of-turn updates: An agent child that exits outside a cancel surfaces process end
+    #[tokio::test]
+    async fn agent_exit_outside_cancel_surfaces_process_end() {
+        // While idle.
+        let (open, control) = controlled_open(false);
+        let mut rt = AcpMainRuntime::with_open(open, std::env::temp_dir());
+        run_plain_turn(&mut rt).await;
+        drop(control);
+        let event = tokio::time::timeout(Duration::from_secs(2), rt.next_idle_event())
+            .await
+            .expect("idle event delivered");
+        assert!(matches!(event, Some(AgentEvent::ProcessEnded)), "{event:?}");
+
+        // During a turn.
+        let (open, control) = controlled_open(true);
+        let mut rt = AcpMainRuntime::with_open(open, std::env::temp_dir());
+        let (tx, mut rx) = mpsc::channel(8);
+        let (result, ()) = tokio::join!(
+            rt.run_turn(
+                turn_req(None),
+                tx,
+                CancelToken::new(),
+                crate::event::PendingUserChoices::shared(),
+            ),
+            async move {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                drop(control);
+            }
+        );
+        assert!(result.is_err());
+        let mut saw_end = false;
+        while let Ok(event) = rx.try_recv() {
+            saw_end |= matches!(event, AgentEvent::ProcessEnded);
+        }
+        assert!(saw_end, "turn error after agent exit reports process end");
     }
 
     /// @spec harness/acp-client Prompt effort: Effort and reasoning mode use different prompt fields

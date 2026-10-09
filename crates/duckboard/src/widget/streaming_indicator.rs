@@ -36,11 +36,10 @@ pub const TICK_MS: u64 = 100;
 /// Diameter of each animated dot, in pixels.
 const DOT_DIAMETER: f32 = 5.0;
 
-/// Three-dot pulsing indicator with an inline "esc to cancel" hint. Each dot's
-/// opacity traces a sine wave, with the dots offset 120° apart so the pulse
-/// travels left-to-right. `esc_count` is the current double-escape counter
-/// used to adjust the hint text (first press switches to "esc to cancel").
-pub fn view<'a, M: 'a>(esc_count: u8) -> Element<'a, M> {
+/// Three-dot pulsing indicator with an inline cancel hint (see
+/// `agent_chat::cancel_hint`). Each dot's opacity traces a sine wave, with the
+/// dots offset 120° apart so the pulse travels left-to-right.
+pub fn view<'a, M: 'a>(hint: String) -> Element<'a, M> {
     // 12 ticks (≈1.2s) per cycle.
     const CYCLE: u64 = 12;
     let tick = TICK.load(Ordering::Relaxed);
@@ -63,13 +62,6 @@ pub fn view<'a, M: 'a>(esc_count: u8) -> Element<'a, M> {
     .spacing(theme::SPACING_XS)
     .align_y(iced::Alignment::Center);
 
-    let hint = if esc_count >= 2 {
-        "cancelling\u{2026}"
-    } else if esc_count == 1 {
-        "esc to cancel"
-    } else {
-        "esc esc to cancel"
-    };
     let hint_text = text(hint).size(theme::font_sm()).color(theme::text_muted());
 
     row![dots, hint_text]
@@ -91,6 +83,11 @@ impl Dot {
     fn new(color: Color) -> Self {
         Self { color }
     }
+}
+
+/// One still dot, sized like the pulsing ones (running-tasks strip).
+pub fn dot<'a, M: 'a>(color: Color) -> Element<'a, M> {
+    Dot::new(color).into()
 }
 
 impl<M> Widget<M, Theme, iced::Renderer> for Dot {

@@ -851,10 +851,7 @@ mod tests {
     #[test]
     fn hook_before_ok() {
         let plan = create_hook("explore", HookPosition::Before, &[]).unwrap();
-        assert_eq!(
-            plan.creates,
-            vec![PathBuf::from("hooks/explore-before.md")]
-        );
+        assert_eq!(plan.creates, vec![PathBuf::from("hooks/explore-before.md")]);
     }
 
     #[test]

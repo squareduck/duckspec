@@ -6,7 +6,8 @@ neutral agent events, and keeps the main agent process warm across turns until c
 
 The shared ACP client runtime drives every harness turn: it spawns a launch-parameterized
 agent child, opens or resumes a session, maps profile `session/update` notifications into
-neutral agent events, and keeps the main agent process warm across turns until cancel.
+neutral agent events, and keeps the main agent process warm across turns until cancel. A
+hot main path is read continuously, so session-scoped updates also arrive between turns.
 Initialize may carry optional per-model effort and catalog status, and a turn's effort
 level is copied onto `session/prompt` as `effort`.
 
@@ -27,7 +28,7 @@ allowed to spawn again and, when a prior session id is supplied, resume that id.
 - **THEN** the spawned agent process is that launch-supplied command
 
 > test: code
-> - crates/duckchat/src/acp/turn.rs:1198
+> - crates/duckchat/src/acp/turn.rs:1316
 
 ### Scenario: A second turn on a hot main path reuses the agent process
 
@@ -41,7 +42,7 @@ allowed to spawn again and, when a prior session id is supplied, resume that id.
   session id
 
 > test: code
-> - crates/duckchat/src/acp/runtime.rs:914
+> - crates/duckchat/src/acp/runtime.rs:1139
 
 ### Scenario: After cancel, a later turn may spawn again and resume a prior session id
 
@@ -52,7 +53,7 @@ allowed to spawn again and, when a prior session id is supplied, resume that id.
 - **AND** it opens the session by resuming that id
 
 > test: code
-> - crates/duckchat/src/acp/runtime.rs:955
+> - crates/duckchat/src/acp/runtime.rs:1180
 
 ## Requirement: Session open and resume
 
@@ -74,7 +75,7 @@ session-not-found outcome so the caller can drop the id and retry.
 - **AND** it surfaces the session id the agent assigned
 
 > test: code
-> - crates/duckchat/src/acp/turn.rs:955
+> - crates/duckchat/src/acp/turn.rs:1045
 
 ### Scenario: A turn with a prior session id resumes that id
 
@@ -83,7 +84,7 @@ session-not-found outcome so the caller can drop the id and retry.
 - **THEN** it opens the session by resuming that same id
 
 > test: code
-> - crates/duckchat/src/acp/turn.rs:1151
+> - crates/duckchat/src/acp/turn.rs:1269
 
 ### Scenario: When the agent rebinds the session id during a turn, the client surfaces the rebound id
 
@@ -93,7 +94,7 @@ session-not-found outcome so the caller can drop the id and retry.
 - **THEN** it surfaces the rebound session id for the caller to persist
 
 > test: code
-> - crates/duckchat/src/acp/runtime.rs:869
+> - crates/duckchat/src/acp/runtime.rs:1094
 
 ### Scenario: A failed load of a missing session surfaces session-not-found
 
@@ -102,15 +103,12 @@ session-not-found outcome so the caller can drop the id and retry.
 - **THEN** the outcome is session-not-found rather than a successful resume
 
 > test: code
-> - crates/duckchat/src/acp/turn.rs:1169
+> - crates/duckchat/src/acp/turn.rs:1287
 
 ## Requirement: Profile event translation
 
-The client SHALL translate profile `session/update` notifications into neutral agent
-events: assistant text and reasoning SHALL surface on separate channels; a tool invocation
-SHALL surface as a tool-use event followed by a result event sharing the same call id; and
-token telemetry SHALL surface as a usage update carrying the used-token count together
-with the active model's context window when known.
+Each profile update shape maps to exactly one neutral event, and the mapping depends only
+on the update itself and the active model's context window.
 
 > test: code
 
@@ -126,7 +124,7 @@ with the active model's context window when known.
 - **AND** the reasoning text is emitted as a separate reasoning event
 
 > test: code
-> - crates/duckchat/src/acp/event.rs:122
+> - crates/duckchat/src/acp/event.rs:150
 
 ### Scenario: A tool call surfaces as a use then a matching result
 
@@ -136,7 +134,7 @@ with the active model's context window when known.
 - **AND** a tool-result event is emitted carrying the same call id and the tool output
 
 > test: code
-> - crates/duckchat/src/acp/event.rs:152
+> - crates/duckchat/src/acp/event.rs:180
 
 ### Scenario: A usage update carries used tokens and the model's context window
 
@@ -146,7 +144,33 @@ with the active model's context window when known.
 - **THEN** a usage event is emitted with that used-token count and that context window
 
 > test: code
-> - crates/duckchat/src/acp/event.rs:195
+> - crates/duckchat/src/acp/event.rs:278
+
+### Scenario: A task update surfaces as a task event
+
+- **GIVEN** a `task` session update carrying a task id, parent tool call id, title, state,
+  progress, and summary
+
+- **WHEN** the client translates the update
+
+- **THEN** a task event is emitted carrying that id, parent tool call id, title, state,
+  progress, and summary
+
+> test: code
+> - crates/duckchat/src/acp/event.rs:223
+
+### Scenario: Session lifecycle updates surface as lifecycle events
+
+- **GIVEN** an `agent_turn` update with state started
+- **AND** an `agent_turn` update with state ended
+- **AND** a `process_ended` update
+- **WHEN** the client translates each update
+- **THEN** the started update is emitted as an agent-turn start event
+- **AND** the ended update is emitted as an agent-turn end event
+- **AND** the `process_ended` update is emitted as a process-end event
+
+> test: code
+> - crates/duckchat/src/acp/event.rs:255
 
 ## Requirement: Mid-turn tool permission auto-allow
 
@@ -166,7 +190,7 @@ after the auto-allow.
 - **AND** the client does not emit a host user-choice event for that request
 
 > test: code
-> - crates/duckchat/src/acp/turn.rs:1370
+> - crates/duckchat/src/acp/turn.rs:1488
 
 ## Requirement: Mid-turn user choice
 
@@ -200,7 +224,7 @@ protocol-correct cancelled outcome for that request.
 - **AND** the agent request remains open until answered or cancelled
 
 > test: code
-> - crates/duckchat/src/acp/turn.rs:1427
+> - crates/duckchat/src/acp/turn.rs:1545
 
 ### Scenario: Host selected answer completes the pending request
 
@@ -210,7 +234,7 @@ protocol-correct cancelled outcome for that request.
 - **AND** the turn may continue after the completion
 
 > test: code
-> - crates/duckchat/src/acp/turn.rs:1506
+> - crates/duckchat/src/acp/turn.rs:1624
 
 ### Scenario: Host custom freeform answer completes the pending request
 
@@ -224,7 +248,7 @@ protocol-correct cancelled outcome for that request.
 - **AND** the request is not completed as cancelled
 
 > test: code
-> - crates/duckchat/src/acp/turn.rs:1831
+> - crates/duckchat/src/acp/turn.rs:1949
 
 ### Scenario: Host cancel completes the pending request as cancelled
 
@@ -233,7 +257,7 @@ protocol-correct cancelled outcome for that request.
 - **THEN** the agent request is completed as cancelled
 
 > test: code
-> - crates/duckchat/src/acp/turn.rs:1565
+> - crates/duckchat/src/acp/turn.rs:1683
 
 ### Scenario: Turn cancel completes a pending choice as cancelled
 
@@ -242,7 +266,7 @@ protocol-correct cancelled outcome for that request.
 - **THEN** the agent request is completed as cancelled
 
 > test: code
-> - crates/duckchat/src/acp/turn.rs:1617
+> - crates/duckchat/src/acp/turn.rs:1735
 
 ### Scenario: Permission product choice carries prompt from tool title
 
@@ -260,7 +284,7 @@ protocol-correct cancelled outcome for that request.
 - **AND** the user-choice event carries the product options
 
 > test: code
-> - crates/duckchat/src/acp/turn.rs:1772
+> - crates/duckchat/src/acp/turn.rs:1890
 
 ## Requirement: Headless and oneshot safety
 
@@ -278,7 +302,7 @@ without parking on oneshot so headless oneshot work cannot deadlock.
 - **THEN** the call completes without waiting for a host UI answer
 
 > test: code
-> - crates/duckchat/src/acp/turn.rs:1682
+> - crates/duckchat/src/acp/turn.rs:1800
 
 ## Requirement: Initialize handshake metadata
 
@@ -297,7 +321,7 @@ that omits them stays a normal model list.
 - **AND** the second model carries no effort
 
 > test: code
-> - crates/duckchat/src/acp/turn.rs:1043
+> - crates/duckchat/src/acp/turn.rs:1161
 
 ### Scenario: Catalog status is optional handshake metadata
 
@@ -312,7 +336,7 @@ that omits them stays a normal model list.
 - **AND** the failed object keeps failed
 
 > test: code
-> - crates/duckchat/src/acp/turn.rs:1091
+> - crates/duckchat/src/acp/turn.rs:1209
 
 ## Requirement: Prompt effort
 
@@ -339,4 +363,52 @@ reasoning-mode field.
 - **AND** the turn with neither omits both
 
 > test: code
-> - crates/duckchat/src/acp/runtime.rs:747
+> - crates/duckchat/src/acp/runtime.rs:972
+
+## Requirement: Out-of-turn updates
+
+A hot main path is read continuously, so what the agent sends between turns is neither
+lost nor held back until the next turn.
+
+> test: code
+
+### Scenario: An update sent after a turn completes is delivered while no turn runs
+
+- **GIVEN** a main path left hot by a completed turn
+- **AND** no turn in progress
+- **WHEN** the agent sends a session update
+- **THEN** the client delivers that update's neutral event
+- **AND** delivery does not wait for a later turn to start
+
+> test: code
+> - crates/duckchat/src/acp/runtime.rs:868
+
+### Scenario: An agent request that arrives while idle is completed without host UI
+
+- **GIVEN** a hot main path with no turn in progress
+- **WHEN** the agent issues an agent-to-client request
+- **THEN** the client completes the request without waiting for a host answer
+- **AND** no user-choice event is emitted
+
+> test: code
+> - crates/duckchat/src/acp/runtime.rs:887
+
+### Scenario: An agent child that exits outside a cancel surfaces process end
+
+- **GIVEN** a hot main path
+- **WHEN** the agent child exits without a cancel having been requested
+- **THEN** the client emits a process-end event
+- **AND** it does so whether or not a turn was in progress
+
+> test: code
+> - crates/duckchat/src/acp/runtime.rs:935
+
+### Scenario: A message arriving in pieces is delivered whole
+
+- **GIVEN** an agent that writes one JSON-RPC line in several slow pieces
+- **WHEN** the client reads the agent's output
+- **THEN** it receives that line as one complete message
+- **AND** no part of the line is dropped
+
+> test: code
+> - crates/duckchat/src/acp/turn.rs:1082

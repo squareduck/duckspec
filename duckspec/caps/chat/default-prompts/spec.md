@@ -220,7 +220,7 @@ input hints setting.
 - **THEN** it is disabled
 
 > test: code
-> - crates/duckboard/src/config.rs:278
+> - crates/duckboard/src/config.rs:297
 
 ### Scenario: Oneshot launch requires agent input hints enabled
 
@@ -241,7 +241,7 @@ input hints setting.
 - **THEN** the list is exactly that single lifecycle option in empty-send form
 
 > test: code
-> - crates/duckboard/src/area/interaction.rs:968
+> - crates/duckboard/src/area/interaction.rs:969
 
 ### Scenario: Oneshot launch is skipped when the next-action list is non-empty
 
@@ -341,7 +341,7 @@ bootstrap.
 - **THEN** the list is exactly the explore stage command in empty-send form
 
 > test: code
-> - crates/duckboard/src/area/interaction.rs:845
+> - crates/duckboard/src/area/interaction.rs:846
 
 ### Scenario: Empty change session with unfinished steps seeds apply
 
@@ -351,7 +351,7 @@ bootstrap.
 - **THEN** the list is exactly the apply stage command in empty-send form
 
 > test: code
-> - crates/duckboard/src/area/interaction.rs:858
+> - crates/duckboard/src/area/interaction.rs:859
 
 ### Scenario: Empty session with inherited next actions uses inherited list
 
@@ -546,7 +546,7 @@ path.
 - **AND** the new session transcript is empty
 
 > test: code
-> - crates/duckboard/src/area/interaction.rs:879
+> - crates/duckboard/src/area/interaction.rs:880
 
 ### Scenario: New change session with empty donor keeps bootstrap behavior
 
@@ -557,7 +557,7 @@ path.
 - **THEN** the new session's next-action list is exactly that single lifecycle option
 
 > test: code
-> - crates/duckboard/src/area/interaction.rs:908
+> - crates/duckboard/src/area/interaction.rs:909
 
 ### Scenario: Inherited list starts at first action
 
@@ -568,4 +568,4 @@ path.
 - **THEN** empty submit on the new session sends the first inherited send token
 
 > test: code
-> - crates/duckboard/src/area/interaction.rs:934
+> - crates/duckboard/src/area/interaction.rs:935

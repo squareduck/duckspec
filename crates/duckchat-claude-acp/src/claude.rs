@@ -6,6 +6,7 @@ pub(crate) mod duplex;
 mod map;
 mod protocol;
 mod spawn;
+mod tasks;
 
 pub(crate) use content::acp_prompt_to_claude_content;
 #[cfg(test)]

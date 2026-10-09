@@ -24,6 +24,10 @@ pub struct ChatMessage {
     /// existed.
     #[serde(default)]
     pub is_priming: bool,
+    /// Content of a notice: a turn the harness started on its own. Kept
+    /// apart from the user's turns; absent on sessions saved before notices.
+    #[serde(default)]
+    pub notice: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -56,6 +60,61 @@ pub enum ContentBlock {
     UserChoiceAnswer {
         text: String,
     },
+    /// Where a background task was first reported; renders that task's
+    /// current entry in `ChatSession::tasks`.
+    Task {
+        task_id: String,
+    },
+    /// Opens a notice, linked to the most recently finished task.
+    NoticeStart {
+        task_id: Option<String>,
+        #[serde(default)]
+        state: NoticeState,
+    },
+}
+
+/// Lifecycle of a notice. Ends `Closed` at the agent turn's end or on reload,
+/// `Cancelled` when the user cancels it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum NoticeState {
+    #[default]
+    Open,
+    Closed,
+    Cancelled,
+}
+
+/// Background work a harness reported for this session, one entry per task id.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BackgroundTask {
+    pub id: String,
+    /// Tool call that spawned the task, when known.
+    pub parent_tool_id: Option<String>,
+    pub title: String,
+    pub state: BackgroundTaskState,
+    pub progress: Option<String>,
+    pub summary: Option<String>,
+}
+
+/// Task states: the harness reports the first four; duckboard assigns
+/// `Interrupted` when no final state can arrive any more.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum BackgroundTaskState {
+    Running,
+    Completed,
+    Failed,
+    Cancelled,
+    Interrupted,
+}
+
+impl From<duckchat::event::TaskState> for BackgroundTaskState {
+    fn from(state: duckchat::event::TaskState) -> Self {
+        match state {
+            duckchat::event::TaskState::Running => Self::Running,
+            duckchat::event::TaskState::Completed => Self::Completed,
+            duckchat::event::TaskState::Failed => Self::Failed,
+            duckchat::event::TaskState::Cancelled => Self::Cancelled,
+        }
+    }
 }
 
 /// Effort level a chat chose for one model. `None` on the session means the
@@ -117,6 +176,11 @@ pub struct ChatSession {
     /// `None` means the chat has not chosen (including sessions saved before
     /// effort pins existed). The composer then shows the catalog default.
     pub effort_pin: Option<EffortPin>,
+    /// Background tasks, upserted by id. Empty on sessions saved before tasks.
+    pub tasks: Vec<BackgroundTask>,
+    /// Task that most recently reached a final state; the next notice links
+    /// to it. Not persisted.
+    pub last_finished_task: Option<String>,
 }
 
 impl ChatSession {
@@ -146,7 +210,138 @@ impl ChatSession {
             context_tokens: 0,
             unsynced_draft: None,
             effort_pin: None,
+            tasks: Vec::new(),
+            last_finished_task: None,
         }
+    }
+
+    /// Commit one assistant block, as notice content while a notice is open.
+    pub fn push_assistant(&mut self, block: ContentBlock) {
+        let notice = self.notice_open();
+        self.messages.push(ChatMessage {
+            role: Role::Assistant,
+            content: vec![block],
+            timestamp: String::new(),
+            is_priming: false,
+            notice,
+        });
+    }
+
+    /// The latest notice start, if any.
+    fn last_notice_state(&mut self) -> Option<&mut NoticeState> {
+        self.messages
+            .iter_mut()
+            .rev()
+            .flat_map(|m| m.content.iter_mut().rev())
+            .find_map(|block| match block {
+                ContentBlock::NoticeStart { state, .. } => Some(state),
+                _ => None,
+            })
+    }
+
+    /// Whether a notice has started and not ended.
+    pub fn notice_open(&self) -> bool {
+        self.messages
+            .iter()
+            .rev()
+            .flat_map(|m| m.content.iter().rev())
+            .find_map(|block| match block {
+                ContentBlock::NoticeStart { state, .. } => Some(*state == NoticeState::Open),
+                _ => None,
+            })
+            .unwrap_or(false)
+    }
+
+    /// Open a notice linked to the most recently finished task.
+    pub fn open_notice(&mut self) {
+        self.messages.push(ChatMessage {
+            role: Role::Assistant,
+            content: vec![ContentBlock::NoticeStart {
+                task_id: self.last_finished_task.clone(),
+                state: NoticeState::Open,
+            }],
+            timestamp: String::new(),
+            is_priming: false,
+            notice: true,
+        });
+    }
+
+    /// End the open notice, if any, in `end`.
+    pub fn end_notice(&mut self, end: NoticeState) {
+        if let Some(state) = self.last_notice_state()
+            && *state == NoticeState::Open
+        {
+            *state = end;
+        }
+    }
+
+    /// Upsert a task. The first update for an id anchors it at the current
+    /// position. Updates that omit the title or parent keep the stored ones.
+    /// Returns `true` when the task is new or its state changed.
+    pub fn upsert_task(&mut self, update: &duckchat::event::TaskUpdate) -> bool {
+        let state = BackgroundTaskState::from(update.state);
+        if state != BackgroundTaskState::Running {
+            self.last_finished_task = Some(update.id.clone());
+        }
+        let Some(task) = self.tasks.iter_mut().find(|t| t.id == update.id) else {
+            self.tasks.push(BackgroundTask {
+                id: update.id.clone(),
+                parent_tool_id: update.parent_tool_id.clone(),
+                title: update.title.clone(),
+                state,
+                progress: update.progress.clone(),
+                summary: update.summary.clone(),
+            });
+            self.push_assistant(ContentBlock::Task {
+                task_id: update.id.clone(),
+            });
+            return true;
+        };
+        if !update.title.is_empty() {
+            task.title = update.title.clone();
+        }
+        if update.parent_tool_id.is_some() {
+            task.parent_tool_id = update.parent_tool_id.clone();
+        }
+        if update.progress.is_some() {
+            task.progress = update.progress.clone();
+        }
+        if update.summary.is_some() {
+            task.summary = update.summary.clone();
+        }
+        let changed = task.state != state;
+        task.state = state;
+        changed
+    }
+
+    /// Mark every running task interrupted: the process that ran them is
+    /// gone. Returns `true` when any task changed.
+    pub fn interrupt_running_tasks(&mut self) -> bool {
+        self.end_running_tasks(BackgroundTaskState::Interrupted)
+    }
+
+    /// Mark every running task cancelled: the user stopped them. Returns
+    /// `true` when any task changed.
+    pub fn cancel_running_tasks(&mut self) -> bool {
+        self.end_running_tasks(BackgroundTaskState::Cancelled)
+    }
+
+    fn end_running_tasks(&mut self, end: BackgroundTaskState) -> bool {
+        let mut changed = false;
+        for task in &mut self.tasks {
+            if task.state == BackgroundTaskState::Running {
+                task.state = end;
+                changed = true;
+            }
+        }
+        changed
+    }
+
+    /// Tasks still running, in the order they were first reported.
+    pub fn running_tasks(&self) -> impl Iterator<Item = &BackgroundTask> {
+        self.tasks
+            .iter()
+            .filter(|t| t.state == BackgroundTaskState::Running)
     }
 }
 
@@ -175,6 +370,9 @@ struct PersistedSession {
     /// Absent on sessions written before effort pins existed.
     #[serde(default)]
     effort_pin: Option<EffortPin>,
+    /// Absent on sessions written before background tasks existed.
+    #[serde(default)]
+    tasks: Vec<BackgroundTask>,
 }
 
 /// What the title summariser should summarise. A "bare slash command" turn
@@ -353,7 +551,7 @@ pub fn load_sessions_for(scope: &str, project_root: Option<&Path>) -> Vec<ChatSe
         let Ok(persisted) = serde_json::from_str::<PersistedSession>(&data) else {
             continue;
         };
-        sessions.push(ChatSession {
+        let mut session = ChatSession {
             id: persisted.id,
             scope: scope.to_string(),
             created_at_nanos: persisted.created_at_nanos,
@@ -370,7 +568,13 @@ pub fn load_sessions_for(scope: &str, project_root: Option<&Path>) -> Vec<ChatSe
             context_tokens: persisted.context_tokens,
             unsynced_draft: persisted.unsynced_draft,
             effort_pin: persisted.effort_pin,
-        });
+            tasks: persisted.tasks,
+            last_finished_task: None,
+        };
+        // Nothing that was running when this was saved can still report.
+        session.interrupt_running_tasks();
+        session.end_notice(NoticeState::Closed);
+        sessions.push(session);
     }
     sessions.sort_by_key(|s| std::cmp::Reverse(s.created_at_nanos));
     // At load time we don't yet have the caller's preferred label (exploration
@@ -417,6 +621,7 @@ pub fn save_session(session: &ChatSession, project_root: Option<&Path>) -> anyho
         context_tokens: session.context_tokens,
         unsynced_draft: session.unsynced_draft.clone(),
         effort_pin: session.effort_pin.clone(),
+        tasks: session.tasks.clone(),
     };
     let data = serde_json::to_string_pretty(&persisted)?;
     write_atomic(&path, data.as_bytes())?;
@@ -698,6 +903,7 @@ mod tests {
             content: vec![ContentBlock::Text(text.into())],
             timestamp: String::new(),
             is_priming: false,
+            notice: false,
         }
     }
 
@@ -707,6 +913,7 @@ mod tests {
             content: vec![ContentBlock::Text(text.into())],
             timestamp: String::new(),
             is_priming: true,
+            notice: false,
         }
     }
 
@@ -716,6 +923,7 @@ mod tests {
             content: vec![ContentBlock::Text(text.into())],
             timestamp: String::new(),
             is_priming: false,
+            notice: false,
         }
     }
 
@@ -1051,6 +1259,7 @@ mod tests {
                     }],
                     timestamp: String::new(),
                     is_priming: false,
+                    notice: false,
                 },
                 ChatMessage {
                     role: Role::User,
@@ -1059,6 +1268,7 @@ mod tests {
                     }],
                     timestamp: String::new(),
                     is_priming: false,
+                    notice: false,
                 },
             ];
 
@@ -1116,6 +1326,7 @@ mod tests {
                     ],
                     timestamp: String::new(),
                     is_priming: false,
+                    notice: false,
                 },
             ];
             save_session(&session, Some(&root)).unwrap();
@@ -1161,6 +1372,7 @@ mod tests {
                 content: vec![ContentBlock::Reasoning("consider the edge cases".into())],
                 timestamp: String::new(),
                 is_priming: false,
+                notice: false,
             }];
 
             // WHEN the session is persisted and loaded again.
@@ -1267,6 +1479,180 @@ mod tests {
         });
     }
 
+    fn task_update(
+        id: &str,
+        state: duckchat::event::TaskState,
+        summary: Option<&str>,
+    ) -> duckchat::event::TaskUpdate {
+        duckchat::event::TaskUpdate {
+            id: id.into(),
+            parent_tool_id: Some(format!("call-{id}")),
+            title: format!("Task {id}"),
+            state,
+            progress: None,
+            summary: summary.map(str::to_string),
+        }
+    }
+
+    fn task_state(session: &ChatSession, id: &str) -> BackgroundTaskState {
+        session.tasks.iter().find(|t| t.id == id).unwrap().state
+    }
+
+    fn notice_starts(session: &ChatSession) -> Vec<(Option<String>, NoticeState)> {
+        session
+            .messages
+            .iter()
+            .flat_map(|m| &m.content)
+            .filter_map(|block| match block {
+                ContentBlock::NoticeStart { task_id, state } => Some((task_id.clone(), *state)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// @spec chat/background-tasks Interrupted work: Process end marks running tasks interrupted
+    #[test]
+    fn process_end_marks_running_tasks_interrupted() {
+        use duckchat::event::TaskState;
+        // GIVEN a session with running tasks (and one already finished).
+        let mut session = ChatSession::new("t".into());
+        session.upsert_task(&task_update("t1", TaskState::Running, None));
+        session.upsert_task(&task_update("t2", TaskState::Running, None));
+        session.upsert_task(&task_update("t3", TaskState::Completed, Some("done")));
+
+        // WHEN a process-end event arrives.
+        assert!(session.interrupt_running_tasks());
+
+        // THEN those tasks end as interrupted.
+        assert_eq!(task_state(&session, "t1"), BackgroundTaskState::Interrupted);
+        assert_eq!(task_state(&session, "t2"), BackgroundTaskState::Interrupted);
+        assert_eq!(task_state(&session, "t3"), BackgroundTaskState::Completed);
+    }
+
+    /// @spec chat/background-tasks Interrupted work: Reload marks running tasks interrupted and closes an open notice
+    #[test]
+    fn reload_marks_running_tasks_interrupted_and_closes_an_open_notice() {
+        use duckchat::event::TaskState;
+        let tmp = FsTmp::new();
+        with_home(tmp.path(), || {
+            let root = tmp.path().join("project-tasks-reload");
+            std::fs::create_dir_all(&root).unwrap();
+
+            // GIVEN a stored session with a running task and an unclosed notice.
+            let mut session = ChatSession::new("tasks-reload-scope".into());
+            session.id = "sess-tasks-reload".into();
+            session.upsert_task(&task_update("t1", TaskState::Running, None));
+            session.open_notice();
+            session.push_assistant(ContentBlock::Text("reacting".into()));
+            assert!(session.notice_open());
+            save_session(&session, Some(&root)).unwrap();
+
+            // WHEN the session is loaded.
+            let loaded = load_sessions_for("tasks-reload-scope", Some(&root));
+
+            // THEN the task is interrupted AND the notice is closed.
+            let sess = loaded.iter().find(|s| s.id == "sess-tasks-reload").unwrap();
+            assert_eq!(task_state(sess, "t1"), BackgroundTaskState::Interrupted);
+            assert_eq!(notice_starts(sess), vec![(None, NoticeState::Closed)]);
+            assert!(!sess.notice_open());
+        });
+    }
+
+    /// @spec chat/background-tasks Durable tasks: Tasks and notices survive persist and reload
+    #[test]
+    fn tasks_and_notices_survive_persist_and_reload() {
+        use duckchat::event::TaskState;
+        let tmp = FsTmp::new();
+        with_home(tmp.path(), || {
+            let root = tmp.path().join("project-tasks-rt");
+            std::fs::create_dir_all(&root).unwrap();
+
+            // GIVEN a session with finished tasks, their anchors, and a notice
+            // linked to a task.
+            let mut session = ChatSession::new("tasks-rt-scope".into());
+            session.id = "sess-tasks-rt".into();
+            session.upsert_task(&task_update("t1", TaskState::Running, None));
+            session.upsert_task(&duckchat::event::TaskUpdate {
+                progress: Some("compiling".into()),
+                ..task_update("t1", TaskState::Running, None)
+            });
+            session.upsert_task(&task_update(
+                "t1",
+                TaskState::Completed,
+                Some("Build passed"),
+            ));
+            session.upsert_task(&task_update("t2", TaskState::Failed, Some("Lint failed")));
+            session.open_notice();
+            session.push_assistant(ContentBlock::Text("Both finished.".into()));
+            session.end_notice(NoticeState::Closed);
+            let tasks = session.tasks.clone();
+
+            // WHEN the session is persisted and reloaded.
+            save_session(&session, Some(&root)).unwrap();
+            let loaded = load_sessions_for("tasks-rt-scope", Some(&root));
+            let sess = loaded.iter().find(|s| s.id == "sess-tasks-rt").unwrap();
+
+            // THEN each task keeps its state, progress, and summary.
+            assert_eq!(sess.tasks, tasks);
+            assert_eq!(sess.tasks[0].progress.as_deref(), Some("compiling"));
+            assert_eq!(sess.tasks[0].summary.as_deref(), Some("Build passed"));
+            assert_eq!(sess.tasks[1].state, BackgroundTaskState::Failed);
+
+            // AND the anchors and the notice with its task link are preserved.
+            let anchors: Vec<&str> = sess
+                .messages
+                .iter()
+                .flat_map(|m| &m.content)
+                .filter_map(|block| match block {
+                    ContentBlock::Task { task_id } => Some(task_id.as_str()),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(anchors, ["t1", "t2"]);
+            assert_eq!(
+                notice_starts(sess),
+                vec![(Some("t2".into()), NoticeState::Closed)]
+            );
+            let notice_text = sess.messages.last().unwrap();
+            assert!(notice_text.notice);
+            assert!(
+                matches!(&notice_text.content[..], [ContentBlock::Text(t)] if t == "Both finished.")
+            );
+        });
+    }
+
+    /// @spec chat/background-tasks Durable tasks: A session saved before tasks existed still loads
+    #[test]
+    fn a_session_saved_before_tasks_existed_still_loads() {
+        let tmp = FsTmp::new();
+        with_home(tmp.path(), || {
+            let root = tmp.path().join("project-legacy-tasks");
+            std::fs::create_dir_all(&root).unwrap();
+
+            // GIVEN a stored session with no task or notice content.
+            let dir = scope_dir("legacy-tasks-scope", Some(&root));
+            std::fs::create_dir_all(&dir).unwrap();
+            let raw = r#"{
+  "id": "sess-legacy-tasks",
+  "created_at_nanos": 1,
+  "messages": [
+    { "role": "User", "content": [{ "Text": "hello" }], "timestamp": "" },
+    { "role": "Assistant", "content": [{ "Text": "hi" }], "timestamp": "" }
+  ]
+}"#;
+            std::fs::write(dir.join("sess-legacy-tasks.json"), raw).unwrap();
+
+            // WHEN the session is loaded.
+            let loaded = load_sessions_for("legacy-tasks-scope", Some(&root));
+
+            // THEN it loads with no tasks.
+            let sess = loaded.iter().find(|s| s.id == "sess-legacy-tasks").unwrap();
+            assert!(sess.tasks.is_empty());
+            assert_eq!(sess.messages.len(), 2);
+            assert!(sess.messages.iter().all(|m| !m.notice));
+        });
+    }
+
     /// @spec chat/persistence Unsynced draft durability: A legacy session without an unsynced draft still loads
     #[test]
     fn legacy_session_without_unsynced_draft_still_loads() {
@@ -1337,6 +1723,7 @@ mod tests {
                     ],
                     timestamp: String::new(),
                     is_priming: false,
+                    notice: false,
                 },
             ];
             save_session(&session, Some(&root)).unwrap();

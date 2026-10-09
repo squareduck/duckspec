@@ -34,7 +34,7 @@ exists or when neither or both position flags are supplied.
 - **THEN** the command fails without overwriting the existing file
 
 > test: code
-> - crates/duckpond/src/plan.rs:873
+> - crates/duckpond/src/plan.rs:870
 
 ### Scenario: Refuse without exactly one of before or after
 
@@ -103,7 +103,7 @@ verbatim (no required H1 or H1 stripping).
   stripping an H1
 
 > test: code
-> - crates/duckspec/src/cmd/template.rs:160
+> - crates/duckspec/src/cmd/template.rs:164
 
 ## Requirement: Known stages
 
@@ -120,4 +120,4 @@ Hook create SHALL accept only the known stage names used for scaffolding — `ex
 - **THEN** the command fails without creating a hook file
 
 > test: code
-> - crates/duckpond/src/plan.rs:866
+> - crates/duckpond/src/plan.rs:863

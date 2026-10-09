@@ -585,6 +585,14 @@ pub enum AgentEvent {
         allow_cancel: bool,
     },
     TurnComplete,
+    /// A background task's current snapshot; may arrive outside a turn.
+    TaskUpdate(duckchat::event::TaskUpdate),
+    /// The harness started a turn on its own; content until
+    /// `AgentTurnEnded` belongs to a notice.
+    AgentTurnStarted,
+    AgentTurnEnded,
+    /// The harness process ended unexpectedly; running tasks cannot finish.
+    ProcessEnded,
     Error(String),
     ProcessExited,
 }
@@ -702,6 +710,10 @@ async fn drive_provider<P: duckchat::Provider + 'static>(
             // model report has nothing to update — skip it rather than emit a
             // no-op usage event.
             duckchat::AgentEvent::ModelUpdate { .. } => continue,
+            duckchat::AgentEvent::TaskUpdate(update) => AgentEvent::TaskUpdate(update),
+            duckchat::AgentEvent::AgentTurnStarted => AgentEvent::AgentTurnStarted,
+            duckchat::AgentEvent::AgentTurnEnded => AgentEvent::AgentTurnEnded,
+            duckchat::AgentEvent::ProcessEnded => AgentEvent::ProcessEnded,
             duckchat::AgentEvent::UsageUpdate(usage) => AgentEvent::UsageUpdate {
                 input_tokens: usage.input_tokens.unwrap_or(0),
                 output_tokens: usage.output_tokens.unwrap_or(0),

@@ -1,15 +1,17 @@
-//! Long-lived duplex `claude` child: open, prompt, cancel/kill.
+//! Long-lived duplex `claude` child: spawn, write, interpret output, kill.
+//!
+//! A pump reads Claude's stdout into whole lines; the agent loop pulls them
+//! with [`ClaudeDuplex::next_line`] and turns each into a [`ClaudeLine`].
 
-use std::future::Future;
-use std::path::{Path, PathBuf};
-use std::pin::Pin;
+use std::path::PathBuf;
 use std::sync::Arc;
 #[cfg(test)]
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use serde_json::{Value, json};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::process::{Child, ChildStdin, ChildStdout, Command};
+use tokio::io::AsyncWriteExt;
+use tokio::process::{Child, ChildStdin, Command};
+use tokio::sync::mpsc;
 
 use super::ask_user::{
     self, ASK_USER_QUESTION, PermissionDecision, encode_control_response, parse_control_permission,
@@ -17,16 +19,11 @@ use super::ask_user::{
 use super::map::claude_line_to_updates;
 use super::protocol::ProtocolMsg;
 use super::spawn::build_claude_command;
+use super::tasks::RunningTasks;
+use crate::pump;
 
-/// Async resolver for Claude control permission / canUseTool requests.
-/// `(request_id, tool_name, tool_input) → decision`.
-pub type PermissionResolver<'a> = dyn FnMut(
-        String,
-        String,
-        Value,
-    ) -> Pin<Box<dyn Future<Output = Result<PermissionDecision, DuplexError>> + Send + 'a>>
-    + Send
-    + 'a;
+/// Session id held until a fresh process reports its native id.
+const UNBOUND_SESSION: &str = "pending-claude";
 
 /// Arguments used when spawning an inner Claude process.
 #[derive(Debug, Clone)]
@@ -72,9 +69,28 @@ pub fn counting_factory(
 pub struct ClaudeDuplex {
     child: Child,
     stdin: ChildStdin,
-    stdout: BufReader<ChildStdout>,
+    /// Whole stdout lines from the pump; closes when Claude's stdout ends.
+    lines: mpsc::UnboundedReceiver<String>,
     /// Claude Code native session id (ACP sessionId).
     pub session_id: String,
+    /// Tasks this process started that have not reported a final state.
+    tasks: RunningTasks,
+}
+
+/// What one Claude stdout line means to the agent loop.
+pub enum ClaudeLine {
+    /// Output of the main agent's turn: text, thinking, tool calls, usage.
+    TurnOutput(Vec<Value>),
+    /// Anything else: task lines, system lines, and subagent output (whose
+    /// update list is empty).
+    Background(Vec<Value>),
+    /// An AskUserQuestion control request waiting for a decision.
+    Question {
+        request_id: String,
+        tool_input: Value,
+    },
+    /// The `result` that ends Claude's current turn.
+    Result(Result<(), DuplexError>),
 }
 
 #[derive(Debug)]
@@ -104,91 +120,16 @@ impl std::fmt::Display for DuplexError {
 }
 
 impl ClaudeDuplex {
-    /// Test helper: [`open_with_first_prompt_resolved`] with auto-allow for all
-    /// control permissions (no parent AskUserQuestion bridge).
-    ///
-    /// Spawn Claude, write the first user message, then read init + stream until
-    /// `result`. Live `claude` only emits a session id after user content, so
-    /// this path never waits for init before write.
-    ///
-    /// `resume`: `None` for a fresh conversation; `Some(id)` for `--resume`.
-    /// Missing resume sessions surface as [`DuplexError::SessionNotFound`].
-    #[cfg(test)]
-    #[allow(clippy::too_many_arguments)]
-    pub async fn open_with_first_prompt(
+    /// Spawn Claude and start pumping its stdout. Live `claude` only emits a
+    /// session id after user content, so the caller writes the first prompt
+    /// right away; a resume miss surfaces as an error `result`.
+    pub fn spawn(
         factory: &ClaudeSpawnFactory,
-        cwd: &Path,
-        resume: Option<&str>,
-        model: Option<&str>,
-        effort: Option<&str>,
-        bypass_permissions: bool,
-        content: Vec<Value>,
-        on_update: &mut (dyn FnMut(Value) + Send),
+        args: &ClaudeSpawnArgs,
     ) -> Result<Self, DuplexError> {
-        let mut auto = |_rid: String, _name: String, _input: Value| {
-            Box::pin(async { Ok(ask_user::auto_allow_ordinary_tool()) })
-                as Pin<Box<dyn Future<Output = Result<PermissionDecision, DuplexError>> + Send>>
-        };
-        Self::open_with_first_prompt_resolved(
-            factory,
-            cwd,
-            resume,
-            model,
-            effort,
-            bypass_permissions,
-            content,
-            on_update,
-            &mut auto,
-        )
-        .await
-    }
-
-    /// Spawn Claude, write the first user message, then stream until `result`,
-    /// with an explicit control-permission resolver (ACP parent answers
-    /// AskUserQuestion mid-turn).
-    #[allow(clippy::too_many_arguments)]
-    pub async fn open_with_first_prompt_resolved(
-        factory: &ClaudeSpawnFactory,
-        cwd: &Path,
-        resume: Option<&str>,
-        model: Option<&str>,
-        effort: Option<&str>,
-        bypass_permissions: bool,
-        content: Vec<Value>,
-        on_update: &mut (dyn FnMut(Value) + Send),
-        resolve: &mut PermissionResolver<'_>,
-    ) -> Result<Self, DuplexError> {
-        let args = ClaudeSpawnArgs {
-            cwd: cwd.to_path_buf(),
-            resume: resume.map(str::to_string),
-            model: model.map(str::to_string),
-            effort: effort.map(str::to_string),
-            bypass_permissions,
-        };
-        match Self::spawn_write_and_stream(factory, args, content, on_update, resolve).await {
-            Err(DuplexError::Process(m)) if resume.is_some() && looks_like_missing_session(&m) => {
-                Err(DuplexError::SessionNotFound(m))
-            }
-            Err(DuplexError::Protocol(m)) if resume.is_some() && looks_like_missing_session(&m) => {
-                Err(DuplexError::SessionNotFound(m))
-            }
-            other => other,
-        }
-    }
-
-    /// Spawn, write user content immediately, stream updates until first `result`.
-    async fn spawn_write_and_stream(
-        factory: &ClaudeSpawnFactory,
-        args: ClaudeSpawnArgs,
-        content: Vec<Value>,
-        on_update: &mut (dyn FnMut(Value) + Send),
-        resolve: &mut PermissionResolver<'_>,
-    ) -> Result<Self, DuplexError> {
-        let mut cmd = factory(&args);
-        let mut child = cmd
+        let mut child = factory(args)
             .spawn()
             .map_err(|e| DuplexError::Spawn(format!("failed to spawn claude: {e}")))?;
-
         let stdin = child
             .stdin
             .take()
@@ -197,86 +138,134 @@ impl ClaudeDuplex {
             .stdout
             .take()
             .ok_or_else(|| DuplexError::Process("no stdout on claude subprocess".into()))?;
-        let stdout = BufReader::new(stdout);
 
-        // Prefer the requested resume id until the stream reports a native id.
-        let initial_id = args
-            .resume
-            .clone()
-            .unwrap_or_else(|| "pending-claude".into());
-
-        let mut duplex = Self {
+        Ok(Self {
             child,
             stdin,
-            stdout,
-            session_id: initial_id,
-        };
-
-        if let Err(e) = duplex
-            .prompt_with_resolver(content, on_update, resolve)
-            .await
-        {
-            let _ = duplex.child.kill().await;
-            // Resume miss often arrives as process/protocol error on first write.
-            if args.resume.is_some() {
-                let msg = e.to_string();
-                if looks_like_missing_session(&msg) {
-                    return Err(DuplexError::SessionNotFound(msg));
-                }
-            }
-            return Err(e);
-        }
-
-        // If the stream never set a real id, keep resume id when present.
-        if duplex.session_id == "pending-claude" {
-            if let Some(sid) = args.resume {
-                duplex.session_id = sid;
-            } else {
-                let _ = duplex.child.kill().await;
-                return Err(DuplexError::Protocol(
-                    "claude never emitted a session id during the first turn".into(),
-                ));
-            }
-        }
-
-        Ok(duplex)
+            lines: pump::lines(stdout),
+            // Prefer the requested resume id until the stream reports a native id.
+            session_id: args
+                .resume
+                .clone()
+                .unwrap_or_else(|| UNBOUND_SESSION.into()),
+            tasks: RunningTasks::default(),
+        })
     }
 
-    /// Test helper: [`prompt_with_resolver`] with auto-allow for all control
-    /// permissions (no parent AskUserQuestion bridge).
+    /// Whether Claude has reported (or was resumed with) a native session id.
+    pub fn has_native_id(&self) -> bool {
+        self.session_id != UNBOUND_SESSION
+    }
+
+    /// Write one user message to Claude.
+    pub async fn write_user(&mut self, content: Vec<Value>) -> Result<(), DuplexError> {
+        self.write_claude_line(&json!({
+            "type": "user",
+            "message": { "role": "user", "content": content },
+        }))
+        .await
+    }
+
+    /// Next whole stdout line; `None` once Claude's stdout has ended.
+    /// Cancel-safe, so it can sit in a `select!`.
+    pub async fn next_line(&mut self) -> Option<String> {
+        self.lines.recv().await
+    }
+
+    /// Interpret one stdout line. Ordinary tool permissions are allowed here
+    /// without host UI; AskUserQuestion is handed to the caller.
+    pub async fn interpret(&mut self, line: &str) -> Result<Option<ClaudeLine>, DuplexError> {
+        // Prefer raw Value so control requests are not dropped by typed parse.
+        let Ok(raw) = serde_json::from_str::<Value>(line) else {
+            return Ok(None);
+        };
+
+        if let Some((request_id, tool_name, tool_input)) = parse_control_permission(&raw) {
+            if tool_name == ASK_USER_QUESTION {
+                // Host chips own the UI — do not emit tool_call Activity chrome.
+                return Ok(Some(ClaudeLine::Question {
+                    request_id,
+                    tool_input,
+                }));
+            }
+            // Ordinary tools: never park on host UI (bypass path).
+            self.answer(&request_id, &ask_user::auto_allow_ordinary_tool())
+                .await?;
+            return Ok(None);
+        }
+
+        let Ok(msg) = serde_json::from_value::<ProtocolMsg>(raw) else {
+            return Ok(None);
+        };
+
+        if let Some(sid) = msg.session_id() {
+            self.session_id = sid.to_string();
+        }
+
+        if msg.is_error_result() {
+            let err = msg
+                .error_message()
+                .unwrap_or_else(|| "claude result error".into());
+            let err = if looks_like_missing_session(&err) {
+                DuplexError::SessionNotFound(err)
+            } else {
+                DuplexError::Process(err)
+            };
+            return Ok(Some(ClaudeLine::Result(Err(err))));
+        }
+        if msg.is_result() {
+            return Ok(Some(ClaudeLine::Result(Ok(()))));
+        }
+
+        self.tasks.observe(&msg);
+        let updates = claude_line_to_updates(&msg, &self.session_id);
+        Ok(Some(if msg.is_turn_output() {
+            ClaudeLine::TurnOutput(updates)
+        } else {
+            ClaudeLine::Background(updates)
+        }))
+    }
+
+    /// Complete a control request with `decision`.
+    pub async fn answer(
+        &mut self,
+        request_id: &str,
+        decision: &PermissionDecision,
+    ) -> Result<(), DuplexError> {
+        self.write_claude_line(&encode_control_response(request_id, decision))
+            .await
+    }
+
+    /// Test helper: write one user message and stream updates until `result`,
+    /// allowing every tool (no parent AskUserQuestion bridge).
     #[cfg(test)]
     pub async fn prompt(
         &mut self,
         content: Vec<Value>,
         on_update: &mut (dyn FnMut(Value) + Send),
     ) -> Result<(), DuplexError> {
-        let mut auto = |_rid: String, _name: String, _input: Value| {
-            Box::pin(async { Ok(ask_user::auto_allow_ordinary_tool()) })
-                as Pin<Box<dyn Future<Output = Result<PermissionDecision, DuplexError>> + Send>>
-        };
-        self.prompt_with_resolver(content, on_update, &mut auto)
-            .await
+        self.write_user(content).await?;
+        while let Some(line) = self.next_line().await {
+            match self.interpret(&line).await? {
+                Some(ClaudeLine::TurnOutput(updates) | ClaudeLine::Background(updates)) => {
+                    updates.into_iter().for_each(&mut *on_update)
+                }
+                Some(ClaudeLine::Question { request_id, .. }) => {
+                    self.answer(&request_id, &ask_user::auto_allow_ordinary_tool())
+                        .await?;
+                }
+                Some(ClaudeLine::Result(outcome)) => return outcome,
+                None => {}
+            }
+        }
+        Err(DuplexError::Process(
+            "claude closed stdout before result".into(),
+        ))
     }
 
-    /// Write one user message and stream mapped profile updates until `result`.
-    ///
-    /// Each mapped update is delivered via `on_update` as soon as its Claude
-    /// line is read — before the prompt result is known.
-    ///
-    /// Control / permission lines are resolved via `resolve` (AskUserQuestion →
-    /// parent choice; ordinary tools → auto-allow).
-    pub async fn prompt_with_resolver(
-        &mut self,
-        content: Vec<Value>,
-        on_update: &mut (dyn FnMut(Value) + Send),
-        resolve: &mut PermissionResolver<'_>,
-    ) -> Result<(), DuplexError> {
-        let stream_msg = json!({
-            "type": "user",
-            "message": { "role": "user", "content": content },
-        });
-        let mut line = serde_json::to_string(&stream_msg)
-            .map_err(|e| DuplexError::Process(format!("encode user message: {e}")))?;
+    async fn write_claude_line(&mut self, msg: &Value) -> Result<(), DuplexError> {
+        let mut line = serde_json::to_string(msg)
+            .map_err(|e| DuplexError::Process(format!("encode claude line: {e}")))?;
         line.push('\n');
         self.stdin
             .write_all(line.as_bytes())
@@ -286,87 +275,12 @@ impl ClaudeDuplex {
             .flush()
             .await
             .map_err(|e| DuplexError::Process(format!("flush claude stdin: {e}")))?;
-
-        let mut buf = String::new();
-        loop {
-            buf.clear();
-            let n = self
-                .stdout
-                .read_line(&mut buf)
-                .await
-                .map_err(|e| DuplexError::Process(format!("read claude stdout: {e}")))?;
-            if n == 0 {
-                return Err(DuplexError::Process(
-                    "claude closed stdout before result".into(),
-                ));
-            }
-            let trimmed = buf.trim_end();
-            if trimmed.is_empty() {
-                continue;
-            }
-
-            // Prefer raw Value so control requests are not dropped by typed parse.
-            let raw: Value = match serde_json::from_str(trimmed) {
-                Ok(v) => v,
-                Err(_) => continue,
-            };
-
-            if let Some((request_id, tool_name, tool_input)) = parse_control_permission(&raw) {
-                let decision = if tool_name == ASK_USER_QUESTION {
-                    // Host chips own the UI — do not emit tool_call Activity chrome.
-                    resolve(request_id.clone(), tool_name, tool_input).await?
-                } else {
-                    // Ordinary tools: never park on host UI (bypass path).
-                    ask_user::auto_allow_ordinary_tool()
-                };
-                let reply = encode_control_response(&request_id, &decision);
-                self.write_claude_line(&reply).await?;
-                continue;
-            }
-
-            let msg: ProtocolMsg = match serde_json::from_value(raw) {
-                Ok(m) => m,
-                Err(_) => continue,
-            };
-
-            if let Some(sid) = msg.session_id() {
-                self.session_id = sid.to_string();
-            }
-
-            if msg.is_error_result() {
-                let err = msg
-                    .error_message()
-                    .unwrap_or_else(|| "claude result error".into());
-                if looks_like_missing_session(&err) {
-                    return Err(DuplexError::SessionNotFound(err));
-                }
-                return Err(DuplexError::Process(err));
-            }
-
-            for update in claude_line_to_updates(&msg, &self.session_id) {
-                on_update(update);
-            }
-
-            if msg.is_result() {
-                break;
-            }
-        }
         Ok(())
     }
 
-    async fn write_claude_line(&mut self, msg: &Value) -> Result<(), DuplexError> {
-        let mut line = serde_json::to_string(msg)
-            .map_err(|e| DuplexError::Process(format!("encode control response: {e}")))?;
-        line.push('\n');
-        self.stdin
-            .write_all(line.as_bytes())
-            .await
-            .map_err(|e| DuplexError::Process(format!("write control response: {e}")))?;
-        self.stdin
-            .flush()
-            .await
-            .map_err(|e| DuplexError::Process(format!("flush control response: {e}")))?;
-        Ok(())
+    /// `cancelled` task updates for every task still running in this process.
+    pub fn cancelled_task_updates(&self) -> Vec<Value> {
+        self.tasks.cancelled_updates(&self.session_id)
     }
 
     /// Kill the inner Claude process (cancel / end heat).
@@ -465,24 +379,35 @@ for line in sys.stdin:
         })
     }
 
+    /// Spawn a duplex and run its first prompt (auto-allow, no parent bridge).
+    async fn open(
+        factory: &ClaudeSpawnFactory,
+        resume: Option<&str>,
+        text: &str,
+        on_update: &mut (dyn FnMut(Value) + Send),
+    ) -> Result<ClaudeDuplex, DuplexError> {
+        let args = ClaudeSpawnArgs {
+            cwd: std::env::temp_dir(),
+            resume: resume.map(str::to_string),
+            model: None,
+            effort: None,
+            bypass_permissions: true,
+        };
+        let mut duplex = ClaudeDuplex::spawn(factory, &args)?;
+        duplex
+            .prompt(vec![json!({"type":"text","text":text})], on_update)
+            .await?;
+        Ok(duplex)
+    }
+
     #[tokio::test]
     async fn open_with_first_prompt_surfaces_native_session_id() {
         let factory = scripted_factory();
-        let cwd = std::env::temp_dir();
         let mut updates = Vec::new();
         let mut sink = |u: Value| updates.push(u);
-        let duplex = ClaudeDuplex::open_with_first_prompt(
-            &factory,
-            &cwd,
-            None,
-            None,
-            None,
-            true,
-            vec![json!({"type":"text","text":"hi"})],
-            &mut sink,
-        )
-        .await
-        .expect("open with first prompt");
+        let duplex = open(&factory, None, "hi", &mut sink)
+            .await
+            .expect("open with first prompt");
         assert_eq!(duplex.session_id, "claude-native-sess-1");
         assert!(
             updates
@@ -496,21 +421,9 @@ for line in sys.stdin:
     async fn second_prompt_reuses_process() {
         let counter = Arc::new(AtomicUsize::new(0));
         let factory = counting_factory(scripted_factory(), Arc::clone(&counter));
-        let cwd = std::env::temp_dir();
         let mut u1 = Vec::new();
         let mut sink1 = |u: Value| u1.push(u);
-        let mut duplex = ClaudeDuplex::open_with_first_prompt(
-            &factory,
-            &cwd,
-            None,
-            None,
-            None,
-            true,
-            vec![json!({"type":"text","text":"a"})],
-            &mut sink1,
-        )
-        .await
-        .unwrap();
+        let mut duplex = open(&factory, None, "a", &mut sink1).await.unwrap();
         assert_eq!(counter.load(Ordering::SeqCst), 1);
         assert!(
             u1.iter()
@@ -538,20 +451,8 @@ for line in sys.stdin:
     #[tokio::test]
     async fn missing_resume_is_session_not_found() {
         let factory = scripted_factory();
-        let cwd = std::env::temp_dir();
         let mut sink = |_u: Value| {};
-        match ClaudeDuplex::open_with_first_prompt(
-            &factory,
-            &cwd,
-            Some("missing-session-id"),
-            None,
-            None,
-            true,
-            vec![json!({"type":"text","text":"hi"})],
-            &mut sink,
-        )
-        .await
-        {
+        match open(&factory, Some("missing-session-id"), "hi", &mut sink).await {
             Err(e) => assert!(e.is_session_not_found(), "{e}"),
             Ok(_) => panic!("expected session-not-found for missing resume id"),
         }

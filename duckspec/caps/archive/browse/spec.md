@@ -36,7 +36,7 @@ Idea-owned archived explorations SHALL NOT appear on those lists.
 - **THEN** both the change and the exploration appear as rows
 
 > test: code
-> - crates/duckboard/src/area/change.rs:2857
+> - crates/duckboard/src/area/change.rs:2860
 
 ### Scenario: Mixed archive rows order by archive date descending
 
@@ -48,7 +48,7 @@ Idea-owned archived explorations SHALL NOT appear on those lists.
 - **THEN** all rows appear in descending archive-date order
 
 > test: code
-> - crates/duckboard/src/area/change.rs:2869
+> - crates/duckboard/src/area/change.rs:2872
 
 ### Scenario: Idea-owned archived explorations stay off Change and Dashboard archived lists
 
@@ -57,7 +57,7 @@ Idea-owned archived explorations SHALL NOT appear on those lists.
 - **THEN** that exploration does not appear as a row
 
 > test: code
-> - crates/duckboard/src/area/change.rs:2892
+> - crates/duckboard/src/area/change.rs:2895
 
 ## Requirement: Archived section visibility
 
@@ -76,7 +76,7 @@ section SHALL start collapsed until the user expands them.
 - **AND** it contains that exploration
 
 > test: code
-> - crates/duckboard/src/area/change.rs:2908
+> - crates/duckboard/src/area/change.rs:2911
 
 ### Scenario: Ideas Archive section starts collapsed
 
@@ -95,4 +95,4 @@ section SHALL start collapsed until the user expands them.
 - **THEN** the Archived section is collapsed
 
 > test: code
-> - crates/duckboard/src/area/change.rs:2923
+> - crates/duckboard/src/area/change.rs:2926

@@ -39,6 +39,13 @@ pub trait MainRuntime: Send {
         pending_choices: Arc<PendingUserChoices>,
     ) -> Result<TurnOutcome, Error>;
 
+    /// Next event the agent sends while no turn runs (task updates, its own
+    /// turns, process end). Cancel-safe. The default never resolves, for
+    /// harnesses that send nothing between turns.
+    async fn next_idle_event(&mut self) -> Option<AgentEvent> {
+        std::future::pending().await
+    }
+
     /// Drop any held child. Safe if already cold.
     async fn shutdown(&mut self);
 }

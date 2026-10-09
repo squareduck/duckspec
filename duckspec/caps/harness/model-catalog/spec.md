@@ -22,7 +22,7 @@ harness’s catalog slice with the discovered models.
   catalog slice
 
 > test: code
-> - crates/duckboard/src/agent.rs:848
+> - crates/duckboard/src/agent.rs:860
 
 ### Scenario: Successful refresh replaces that harness’s catalog slice
 
@@ -32,7 +32,7 @@ harness’s catalog slice with the discovered models.
 - **THEN** the harness’s catalog slice is the newly discovered set
 
 > test: code
-> - crates/duckboard/src/agent.rs:867
+> - crates/duckboard/src/agent.rs:879
 
 ## Requirement: Catalog is the selection source
 
@@ -49,7 +49,7 @@ model’s harness and id when present.
 - **THEN** the listed models are exactly the catalog contents
 
 > test: code
-> - crates/duckboard/src/agent.rs:1157
+> - crates/duckboard/src/agent.rs:1169
 
 ### Scenario: Context window lookup uses the catalog entry for the selected model
 
@@ -59,7 +59,7 @@ model’s harness and id when present.
 - **THEN** the resolved window is the window from that catalog entry
 
 > test: code
-> - crates/duckboard/src/agent.rs:1180
+> - crates/duckboard/src/agent.rs:1192
 
 ## Requirement: Clear slice on empty rediscovery
 
@@ -76,7 +76,7 @@ A harness without a last-good policy clears its slice when rediscovery is empty 
 - **THEN** the harness’s catalog slice is empty
 
 > test: code
-> - crates/duckboard/src/agent.rs:891
+> - crates/duckboard/src/agent.rs:903
 
 ### Scenario: Cold failure leaves that harness empty without panic
 
@@ -88,7 +88,7 @@ A harness without a last-good policy clears its slice when rediscovery is empty 
 - **AND** the refresh completes without panicking
 
 > test: code
-> - crates/duckboard/src/agent.rs:907
+> - crates/duckboard/src/agent.rs:919
 
 ## Requirement: Claude catalog retention
 
@@ -116,7 +116,7 @@ successful empty catalog stays empty.
 - **AND** a missing or unreadable snapshot file installs nothing
 
 > test: code
-> - crates/duckboard/src/agent.rs:923
+> - crates/duckboard/src/agent.rs:935
 
 ### Scenario: Successful Claude refresh replaces the catalog
 
@@ -135,7 +135,7 @@ successful empty catalog stays empty.
 - **AND** a later failed refresh after that empty success leaves the Claude slice empty
 
 > test: code
-> - crates/duckboard/src/agent.rs:1024
+> - crates/duckboard/src/agent.rs:1036
 
 ## Requirement: Claude refresh schedule
 
@@ -155,4 +155,4 @@ After app start, only Claude is refreshed again, and only while its catalog is d
 - **AND** the wake and the retry refresh Claude only
 
 > test: code
-> - crates/duckboard/src/agent.rs:1086
+> - crates/duckboard/src/agent.rs:1098

@@ -1,4 +1,13 @@
-//! ACP agent state: sessions, duplex Claude heat, cancel, and profile updates.
+//! ACP agent state and loop: sessions, duplex Claude heat, cancel, and
+//! profile updates.
+//!
+//! One loop owns the agent. It pulls whole lines from the parent's stdin and
+//! from Claude's stdout, so Claude output is forwarded whether or not a
+//! prompt is pending. A prompt writes user content to Claude and is answered
+//! at the `result` that ends its turn. Output Claude produces on its own
+//! while idle is an agent turn, bracketed by `agent_turn` started / ended; a
+//! prompt that arrives during one is held until its `result`, so each
+//! `result` answers exactly one turn.
 //!
 //! Official `claude` is not started on `session/new` or cold `session/load`.
 //! The first `session/prompt` spawns duplex, writes user content, and binds
@@ -12,25 +21,17 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde_json::{Value, json};
-use tokio::io::AsyncBufReadExt;
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::mpsc;
+use tracing::warn;
 
 use crate::claude::ask_user::{
-    self, ASK_USER_QUESTION, ChoiceOption, PermissionDecision, decision_from_cancelled,
-    decision_from_selected, decode_ask_user_input, permission_request_params,
+    ChoiceOption, PermissionDecision, decision_from_cancelled, decision_from_selected,
+    decode_ask_user_input, permission_request_params,
 };
-use crate::claude::duplex::DuplexError;
+use crate::claude::duplex::{ClaudeLine, ClaudeSpawnArgs, DuplexError};
 use crate::claude::{
     ClaudeDuplex, ClaudeSpawnFactory, acp_prompt_to_claude_content, default_spawn_factory,
 };
-
-/// Queued AskUserQuestion that needs a parent ACP permission response.
-struct ChoiceNeed {
-    request_id: String,
-    tool_name: String,
-    tool_input: Value,
-    reply: oneshot::Sender<PermissionDecision>,
-}
 
 /// Errors returned from session operations (mapped to JSON-RPC by the loop).
 #[derive(Debug)]
@@ -95,6 +96,47 @@ struct HotSpawn {
     effort: Option<String>,
 }
 
+/// What Claude's current output belongs to.
+enum Turn {
+    Idle,
+    Prompt(PromptTurn),
+    /// A turn Claude started on its own, and a prompt held until its `result`.
+    Agent(Option<HeldPrompt>),
+}
+
+/// A `session/prompt` that arrived during an agent turn.
+struct HeldPrompt {
+    rpc_id: Value,
+    params: Value,
+}
+
+/// A `session/prompt` written to Claude and not yet answered.
+struct PromptTurn {
+    /// JSON-RPC id of the parent's `session/prompt`.
+    rpc_id: Value,
+    /// Session id the parent prompted with (may be provisional).
+    open_id: String,
+    /// `open_id` resolved to the native id it rebound to, if any.
+    session_id: String,
+    /// This prompt spawned the process, so a failed turn ends it.
+    spawned: bool,
+}
+
+/// AskUserQuestion forwarded to the parent as `session/request_permission`.
+struct PendingChoice {
+    /// Claude's control request id.
+    request_id: String,
+    tool_input: Value,
+    question: Option<String>,
+    options: Vec<ChoiceOption>,
+}
+
+/// One input the loop woke up for.
+enum Input {
+    Parent(Option<String>),
+    Claude(Option<String>),
+}
+
 /// Session table + optional duplex-hot Claude process.
 pub(crate) struct Agent {
     /// Known ACP session handles (provisional and/or native).
@@ -109,14 +151,24 @@ pub(crate) struct Agent {
     factory: ClaudeSpawnFactory,
     /// When true, pass `--permission-mode bypassPermissions`.
     bypass_permissions: bool,
+    /// Every JSON-RPC line for the parent, in order.
+    out: mpsc::UnboundedSender<Value>,
+    turn: Turn,
+    /// Parent choices in flight, keyed by our `session/request_permission` id.
+    choices: HashMap<u64, PendingChoice>,
+    next_rpc_id: u64,
 }
 
 impl Agent {
-    pub(crate) fn new() -> Self {
-        Self::with_factory(default_spawn_factory(), true)
+    pub(crate) fn new(out: mpsc::UnboundedSender<Value>) -> Self {
+        Self::with_factory(default_spawn_factory(), true, out)
     }
 
-    pub(crate) fn with_factory(factory: ClaudeSpawnFactory, bypass_permissions: bool) -> Self {
+    pub(crate) fn with_factory(
+        factory: ClaudeSpawnFactory,
+        bypass_permissions: bool,
+        out: mpsc::UnboundedSender<Value>,
+    ) -> Self {
         Self {
             sessions: HashSet::new(),
             pending: HashMap::new(),
@@ -124,16 +176,77 @@ impl Agent {
             hot: None,
             factory,
             bypass_permissions,
+            out,
+            turn: Turn::Idle,
+            choices: HashMap::new(),
+            next_rpc_id: 10_000,
         }
     }
 
-    /// Test helper: factory that counts inner Claude spawns.
-    #[cfg(test)]
-    pub(crate) fn with_counting_factory(
-        factory: ClaudeSpawnFactory,
-        counter: std::sync::Arc<std::sync::atomic::AtomicUsize>,
-    ) -> Self {
-        Self::with_factory(crate::claude::counting_factory(factory, counter), true)
+    /// Serve the parent until it closes stdin, then tear down Claude heat.
+    pub(crate) async fn run(mut self, mut parent: mpsc::UnboundedReceiver<String>) {
+        while self.step(&mut parent).await {}
+    }
+
+    /// Handle the next parent or Claude line. Returns `false` once the parent
+    /// has closed stdin and heat is torn down.
+    pub(crate) async fn step(&mut self, parent: &mut mpsc::UnboundedReceiver<String>) -> bool {
+        let input = tokio::select! {
+            line = parent.recv() => Input::Parent(line),
+            line = next_claude_line(&mut self.hot) => Input::Claude(line),
+        };
+        match input {
+            Input::Parent(Some(line)) => self.on_parent_line(&line).await,
+            Input::Parent(None) => {
+                self.cancel(None).await;
+                return false;
+            }
+            Input::Claude(Some(line)) => self.on_claude_line(&line).await,
+            Input::Claude(None) => self.on_claude_exit().await,
+        }
+        true
+    }
+
+    async fn on_parent_line(&mut self, line: &str) {
+        let msg: Value = match serde_json::from_str(line) {
+            Ok(v) => v,
+            Err(e) => {
+                warn!("malformed json-rpc line: {e}");
+                return;
+            }
+        };
+        // Notifications (method, no id) — ignore in this profile.
+        let Some(id) = msg.get("id").cloned() else {
+            return;
+        };
+        let Some(method) = msg.get("method").and_then(Value::as_str) else {
+            self.on_parent_response(&id, &msg).await;
+            return;
+        };
+        let params = msg.get("params").cloned().unwrap_or(Value::Null);
+
+        let reply = match method {
+            "initialize" => Ok(self.initialize().await),
+            "session/new" => self.session_new(&params).await,
+            "session/load" => self.session_load(&params).await,
+            "session/prompt" if matches!(self.turn, Turn::Agent(None)) => {
+                // Written to Claude after the agent turn's `result`.
+                self.turn = Turn::Agent(Some(HeldPrompt { rpc_id: id, params }));
+                return;
+            }
+            "session/prompt" => match self.start_prompt(id.clone(), &params).await {
+                // Answered at the `result` that ends this prompt's turn.
+                Ok(()) => return,
+                Err(err) => Err(err),
+            },
+            "session/cancel" => {
+                self.cancel(params.get("sessionId").and_then(Value::as_str))
+                    .await;
+                Ok(json!({}))
+            }
+            other => Err(AgentError::MethodNotFound(other.into())),
+        };
+        self.respond(id, reply);
     }
 
     /// ACP `initialize` result: protocol version, loadSession, the filtered
@@ -150,9 +263,7 @@ impl Agent {
         let model = model_from_params(params);
 
         // Drop any prior heat before opening a new conversation.
-        if let Some(hot) = self.hot.take() {
-            hot.duplex.kill().await;
-        }
+        self.cancel(None).await;
 
         let provisional = new_provisional_id();
         self.sessions.insert(provisional.clone());
@@ -187,9 +298,7 @@ impl Agent {
                 return Ok(json!({}));
             }
             // Wrong session or dead process — tear down; cold load records resume.
-            if let Some(old) = self.hot.take() {
-                old.duplex.kill().await;
-            }
+            self.cancel(None).await;
         }
 
         // Cold load: do not spawn Claude until the first prompt.
@@ -205,72 +314,20 @@ impl Agent {
         Ok(json!({}))
     }
 
-    /// Run a prompt: spawn Claude on first need (write user content then read
-    /// init+stream), or reuse duplex heat. Profile updates are delivered live
-    /// via `on_update`. Returns a prompt result that includes `sessionId` when
-    /// the id rebinds to Claude's native id.
-    ///
-    /// `parent_reader` is the ACP parent's stdin — read mid-prompt for answers
-    /// to agent→parent `session/request_permission`. `write_acp` emits all
-    /// parent-facing JSON-RPC lines (updates + requests + results elsewhere).
-    pub(crate) async fn run_prompt<R, W>(
-        &mut self,
-        params: &Value,
-        on_update: &mut (dyn FnMut(Value) + Send),
-        parent_reader: &mut R,
-        write_acp: &mut W,
-    ) -> Result<Value, AgentError>
-    where
-        R: tokio::io::AsyncBufRead + Unpin + Send,
-        W: FnMut(Value) -> Result<(), AgentError> + Send,
-    {
-        let request_id = params
+    /// Start a prompt: spawn Claude on first need, or reuse duplex heat, then
+    /// write user content. The prompt is answered at its turn's `result`,
+    /// with `sessionId` when the id rebinds to Claude's native id.
+    async fn start_prompt(&mut self, rpc_id: Value, params: &Value) -> Result<(), AgentError> {
+        if !matches!(self.turn, Turn::Idle) {
+            return Err(AgentError::Process("a prompt is already running".into()));
+        }
+        let open_id = params
             .get("sessionId")
             .and_then(Value::as_str)
             .ok_or_else(|| AgentError::InvalidParams("session/prompt missing sessionId".into()))?
             .to_string();
         let content = acp_prompt_to_claude_content(params);
-
-        let open_id = request_id.clone();
-        self.ensure_hot_and_prompt(
-            &request_id,
-            params,
-            content,
-            on_update,
-            parent_reader,
-            write_acp,
-        )
-        .await?;
-
-        let live_id = self
-            .hot
-            .as_ref()
-            .map(|h| h.duplex.session_id.clone())
-            .unwrap_or_else(|| request_id.clone());
-        self.sessions.insert(live_id.clone());
-
-        let mut result = json!({ "stopReason": "end_turn" });
-        if live_id != open_id {
-            result["sessionId"] = json!(live_id);
-        }
-
-        Ok(result)
-    }
-
-    async fn ensure_hot_and_prompt<R, W>(
-        &mut self,
-        request_id: &str,
-        params: &Value,
-        content: Vec<Value>,
-        on_update: &mut (dyn FnMut(Value) + Send),
-        parent_reader: &mut R,
-        write_acp: &mut W,
-    ) -> Result<(), AgentError>
-    where
-        R: tokio::io::AsyncBufRead + Unpin + Send,
-        W: FnMut(Value) -> Result<(), AgentError> + Send,
-    {
-        let resolved = self.resolve_id(request_id);
+        let session_id = self.resolve_id(&open_id);
         let prompt_model = model_from_params(params);
         let prompt_effort = effort_from_params(params);
 
@@ -281,7 +338,7 @@ impl Agent {
         // turn does not cancel that turn.
         let drop_hot = match self.hot.as_mut() {
             Some(hot) => {
-                hot.duplex.session_id != resolved
+                hot.duplex.session_id != session_id
                     || !hot.duplex.alive()
                     || hot.model != prompt_model
                     || hot.effort != prompt_effort
@@ -289,151 +346,248 @@ impl Agent {
             None => false,
         };
         if drop_hot && let Some(old) = self.hot.take() {
+            // The kill ends Claude's background tasks; say so first.
+            for update in old.duplex.cancelled_task_updates() {
+                self.emit_update(update);
+            }
             old.duplex.kill().await;
+            self.choices.clear();
         }
 
-        if self.hot.is_some() {
-            // Reuse process-hot duplex.
-            self.prompt_with_parent_bridge(content, on_update, parent_reader, write_acp, &resolved)
-                .await?;
-            return Ok(());
+        let spawned = self.hot.is_none();
+        if spawned {
+            self.spawn_hot(&open_id, &session_id, params)?;
         }
-
-        // First prompt for this handle: spawn with first user content.
-        let pending = self.pending.remove(request_id).or_else(|| {
-            // Client may only know a persisted native id (no prior open on this process).
-            Some(PendingOpen {
-                cwd: cwd_from_params(params),
-                model: model_from_params(params),
-                resume: Some(resolved.clone()),
-            })
-        });
-
-        let pending = pending.expect("pending open always Some");
-        // Prefer params cwd/model when present; else pending from open/load.
-        let cwd = {
-            let from_params = params.get("cwd").and_then(Value::as_str);
-            if from_params.is_some() {
-                cwd_from_params(params)
-            } else {
-                pending.cwd
+        let hot = self.hot.as_mut().expect("hot after spawn");
+        if let Err(e) = hot.duplex.write_user(content).await {
+            if spawned && let Some(hot) = self.hot.take() {
+                hot.duplex.kill().await;
             }
-        };
-        let model = model_from_params(params).or(pending.model);
-        let effort = effort_from_params(params);
-        // Kept aside: the open future borrows `model` and `effort` until it
-        // drops at the end of this function.
-        let spawned_model = model.clone();
-        let spawned_effort = effort.clone();
-        let resume = pending.resume.clone();
-        let factory = self.factory.clone();
-        let bypass = self.bypass_permissions;
-        let session_for_choice = resume.clone().unwrap_or_else(|| resolved.clone());
-
-        let (need_tx, mut need_rx) = mpsc::unbounded_channel::<ChoiceNeed>();
-        let mut resolve = make_channel_resolver(need_tx);
-        let mut next_req_id = 10_000u64;
-
-        let open_fut = ClaudeDuplex::open_with_first_prompt_resolved(
-            &factory,
-            &cwd,
-            resume.as_deref(),
-            model.as_deref(),
-            effort.as_deref(),
-            bypass,
-            content,
-            on_update,
-            &mut resolve,
-        );
-        tokio::pin!(open_fut);
-        let duplex = loop {
-            tokio::select! {
-                biased;
-                Some(need) = need_rx.recv() => {
-                    let decision = service_parent_choice(
-                        &need.request_id,
-                        &need.tool_name,
-                        &need.tool_input,
-                        parent_reader,
-                        write_acp,
-                        &session_for_choice,
-                        &mut next_req_id,
-                    ).await?;
-                    let _ = need.reply.send(decision);
-                }
-                result = &mut open_fut => {
-                    break result?;
-                }
-            }
-        };
-
-        let native = duplex.session_id.clone();
-        if native != request_id {
-            self.provisional_to_native
-                .insert(request_id.to_string(), native.clone());
+            return Err(e.into());
         }
-        self.sessions.insert(native.clone());
-        self.hot = Some(HotSpawn {
-            duplex,
-            model: spawned_model,
-            effort: spawned_effort,
+
+        self.turn = Turn::Prompt(PromptTurn {
+            rpc_id,
+            open_id,
+            session_id,
+            spawned,
         });
         Ok(())
     }
 
-    /// Prompt the process-hot duplex with parent choice bridging.
-    async fn prompt_with_parent_bridge<R, W>(
+    /// First prompt for this handle: spawn Claude for the pending open, or
+    /// resume `session_id` when the client only knows a persisted native id.
+    fn spawn_hot(
         &mut self,
-        content: Vec<Value>,
-        on_update: &mut (dyn FnMut(Value) + Send),
-        parent_reader: &mut R,
-        write_acp: &mut W,
+        open_id: &str,
         session_id: &str,
-    ) -> Result<(), AgentError>
-    where
-        R: tokio::io::AsyncBufRead + Unpin + Send,
-        W: FnMut(Value) -> Result<(), AgentError> + Send,
-    {
-        let mut hot = self
-            .hot
-            .take()
-            .ok_or_else(|| AgentError::Process("no hot claude".into()))?;
+        params: &Value,
+    ) -> Result<(), AgentError> {
+        let pending = self.pending.remove(open_id).unwrap_or_else(|| PendingOpen {
+            cwd: cwd_from_params(params),
+            model: model_from_params(params),
+            resume: Some(session_id.to_string()),
+        });
+        // Prefer params cwd/model when present; else pending from open/load.
+        let cwd = if params.get("cwd").and_then(Value::as_str).is_some() {
+            cwd_from_params(params)
+        } else {
+            pending.cwd
+        };
+        let args = ClaudeSpawnArgs {
+            cwd,
+            resume: pending.resume,
+            model: model_from_params(params).or(pending.model),
+            effort: effort_from_params(params),
+            bypass_permissions: self.bypass_permissions,
+        };
+        let duplex = ClaudeDuplex::spawn(&self.factory, &args)?;
+        self.hot = Some(HotSpawn {
+            duplex,
+            model: args.model,
+            effort: args.effort,
+        });
+        Ok(())
+    }
 
-        let (need_tx, mut need_rx) = mpsc::unbounded_channel::<ChoiceNeed>();
-        let mut resolve = make_channel_resolver(need_tx);
-        let mut next_req_id = 10_000u64;
-        let session_id = session_id.to_string();
-
-        let result = {
-            let prompt_fut = hot
-                .duplex
-                .prompt_with_resolver(content, on_update, &mut resolve);
-            tokio::pin!(prompt_fut);
-
-            loop {
-                tokio::select! {
-                    biased;
-                    Some(need) = need_rx.recv() => {
-                        let decision = service_parent_choice(
-                            &need.request_id,
-                            &need.tool_name,
-                            &need.tool_input,
-                            parent_reader,
-                            write_acp,
-                            &session_id,
-                            &mut next_req_id,
-                        ).await?;
-                        let _ = need.reply.send(decision);
-                    }
-                    result = &mut prompt_fut => {
-                        break result;
-                    }
+    async fn on_claude_line(&mut self, line: &str) {
+        let Some(hot) = self.hot.as_mut() else {
+            return;
+        };
+        match hot.duplex.interpret(line).await {
+            Ok(Some(ClaudeLine::TurnOutput(updates))) => {
+                if matches!(self.turn, Turn::Idle) {
+                    self.turn = Turn::Agent(None);
+                    let session_id = hot.duplex.session_id.clone();
+                    self.emit_agent_turn(session_id, "started");
+                }
+                for update in updates {
+                    self.emit_update(update);
                 }
             }
-        };
+            Ok(Some(ClaudeLine::Background(updates))) => {
+                for update in updates {
+                    self.emit_update(update);
+                }
+            }
+            Ok(Some(ClaudeLine::Question {
+                request_id,
+                tool_input,
+            })) => self.on_question(request_id, tool_input).await,
+            Ok(Some(ClaudeLine::Result(outcome))) => self.finish_turn(outcome).await,
+            Ok(None) => {}
+            // A failed write means Claude is going away; its EOF follows.
+            Err(e) => warn!("answer claude control request: {e}"),
+        }
+    }
 
-        self.hot = Some(hot);
-        result.map_err(AgentError::from)
+    /// AskUserQuestion: ask the parent while a prompt is pending. During an
+    /// agent turn, while idle, or with nothing to choose, complete it without
+    /// accepting.
+    async fn on_question(&mut self, request_id: String, tool_input: Value) {
+        let (question, options) = decode_ask_user_input(&tool_input);
+        let session_id = match &self.turn {
+            Turn::Prompt(turn) if !options.is_empty() => turn.session_id.clone(),
+            _ => {
+                self.answer_claude(&request_id, &decision_from_cancelled())
+                    .await;
+                return;
+            }
+        };
+        let rpc_id = self.next_rpc_id;
+        self.next_rpc_id += 1;
+        let tool_call_id = format!("ask-user-{request_id}");
+        let params =
+            permission_request_params(&session_id, &tool_call_id, question.as_deref(), &options);
+        self.send(json!({
+            "jsonrpc": "2.0",
+            "id": rpc_id,
+            "method": "session/request_permission",
+            "params": params,
+        }));
+        self.choices.insert(
+            rpc_id,
+            PendingChoice {
+                request_id,
+                tool_input,
+                question,
+                options,
+            },
+        );
+    }
+
+    /// A parent JSON-RPC response: completes the matching AskUserQuestion.
+    async fn on_parent_response(&mut self, id: &Value, msg: &Value) {
+        let Some(choice) = id.as_u64().and_then(|id| self.choices.remove(&id)) else {
+            return;
+        };
+        let decision = map_parent_permission_result(
+            msg,
+            &choice.tool_input,
+            choice.question.as_deref().unwrap_or(""),
+            &choice.options,
+        );
+        self.answer_claude(&choice.request_id, &decision).await;
+    }
+
+    async fn answer_claude(&mut self, request_id: &str, decision: &PermissionDecision) {
+        if let Some(hot) = self.hot.as_mut()
+            && let Err(e) = hot.duplex.answer(request_id, decision).await
+        {
+            // A failed write means Claude is going away; its EOF follows.
+            warn!("answer claude control request: {e}");
+        }
+    }
+
+    /// Claude's `result` ends the current turn: answer a pending prompt, or
+    /// close an agent turn and write the prompt it held.
+    async fn finish_turn(&mut self, outcome: Result<(), DuplexError>) {
+        match std::mem::replace(&mut self.turn, Turn::Idle) {
+            Turn::Idle => {}
+            Turn::Prompt(turn) => self.finish_prompt(turn, outcome).await,
+            Turn::Agent(held) => {
+                if let Err(e) = outcome {
+                    warn!("claude agent turn failed: {e}");
+                }
+                if let Some(hot) = self.hot.as_ref() {
+                    self.emit_agent_turn(hot.duplex.session_id.clone(), "ended");
+                }
+                if let Some(held) = held
+                    && let Err(err) = self.start_prompt(held.rpc_id.clone(), &held.params).await
+                {
+                    self.respond(held.rpc_id, Err(err));
+                }
+            }
+        }
+    }
+
+    /// Answer the prompt whose turn ended.
+    async fn finish_prompt(&mut self, turn: PromptTurn, outcome: Result<(), DuplexError>) {
+        let Some(hot) = self.hot.as_ref() else {
+            return;
+        };
+        let outcome = outcome.and_then(|()| {
+            if turn.spawned && !hot.duplex.has_native_id() {
+                Err(DuplexError::Protocol(
+                    "claude never emitted a session id during the first turn".into(),
+                ))
+            } else {
+                Ok(())
+            }
+        });
+        if let Err(e) = outcome {
+            // A process this prompt spawned does not outlive its failed turn.
+            if turn.spawned
+                && let Some(hot) = self.hot.take()
+            {
+                hot.duplex.kill().await;
+            }
+            self.respond(turn.rpc_id, Err(e.into()));
+            return;
+        }
+
+        let live_id = hot.duplex.session_id.clone();
+        if live_id != turn.open_id {
+            self.provisional_to_native
+                .insert(turn.open_id.clone(), live_id.clone());
+        }
+        self.sessions.insert(live_id.clone());
+        let mut result = json!({ "stopReason": "end_turn" });
+        if live_id != turn.open_id {
+            result["sessionId"] = json!(live_id);
+        }
+        self.respond(turn.rpc_id, Ok(result));
+    }
+
+    /// Claude's stdout ended without a kill: report process end, drop heat,
+    /// and fail a pending prompt.
+    async fn on_claude_exit(&mut self) {
+        let Some(hot) = self.hot.take() else {
+            return;
+        };
+        let session_id = hot.duplex.session_id.clone();
+        hot.duplex.kill().await;
+        self.choices.clear();
+        let unanswered = match std::mem::replace(&mut self.turn, Turn::Idle) {
+            Turn::Idle => None,
+            Turn::Prompt(turn) => Some(turn.rpc_id),
+            Turn::Agent(held) => {
+                self.emit_agent_turn(session_id.clone(), "ended");
+                held.map(|held| held.rpc_id)
+            }
+        };
+        self.emit_update(json!({
+            "sessionId": session_id,
+            "update": { "sessionUpdate": "process_ended" },
+        }));
+        if let Some(rpc_id) = unanswered {
+            self.respond(
+                rpc_id,
+                Err(AgentError::Process(
+                    "claude closed stdout before result".into(),
+                )),
+            );
+        }
     }
 
     /// Resolve provisional open ids to the native id they rebound to.
@@ -444,18 +598,64 @@ impl Agent {
             .unwrap_or_else(|| id.to_string())
     }
 
-    /// Cancel tears down duplex heat. Session ids stay known so a later turn
-    /// may re-spawn and resume.
+    /// Cancel tears down duplex heat and answers a pending prompt as
+    /// cancelled. Session ids stay known so a later turn may re-spawn and
+    /// resume.
     pub(crate) async fn cancel(&mut self, _session_id: Option<&str>) {
         if let Some(hot) = self.hot.take() {
             hot.duplex.kill().await;
         }
+        self.choices.clear();
+        let unanswered = match std::mem::replace(&mut self.turn, Turn::Idle) {
+            Turn::Idle => None,
+            Turn::Prompt(turn) => Some(turn.rpc_id),
+            Turn::Agent(held) => held.map(|held| held.rpc_id),
+        };
+        if let Some(rpc_id) = unanswered {
+            self.respond(rpc_id, Ok(json!({ "stopReason": "cancelled" })));
+        }
+    }
+
+    fn respond(&self, id: Value, reply: Result<Value, AgentError>) {
+        self.send(match reply {
+            Ok(result) => json!({ "jsonrpc": "2.0", "id": id, "result": result }),
+            Err(err) => json!({ "jsonrpc": "2.0", "id": id, "error": err.to_rpc_value() }),
+        });
+    }
+
+    fn emit_agent_turn(&self, session_id: String, state: &str) {
+        self.emit_update(json!({
+            "sessionId": session_id,
+            "update": { "sessionUpdate": "agent_turn", "state": state },
+        }));
+    }
+
+    fn emit_update(&self, update: Value) {
+        self.send(json!({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": update,
+        }));
+    }
+
+    fn send(&self, msg: Value) {
+        // The writer only stops once stdout is gone, and then the parent's
+        // stdin closes too, which ends the loop.
+        let _ = self.out.send(msg);
     }
 
     /// Test/observability: whether an official Claude process is currently hot.
     #[cfg(test)]
     pub(crate) fn has_hot_claude(&self) -> bool {
         self.hot.is_some()
+    }
+}
+
+/// Next line from the hot Claude process; pending forever while cold.
+async fn next_claude_line(hot: &mut Option<HotSpawn>) -> Option<String> {
+    match hot {
+        Some(hot) => hot.duplex.next_line().await,
+        None => std::future::pending().await,
     }
 }
 
@@ -493,102 +693,6 @@ fn effort_from_params(params: &Value) -> Option<String> {
         .map(str::to_string)
 }
 
-type ChoiceResolveFuture = std::pin::Pin<
-    Box<dyn std::future::Future<Output = Result<PermissionDecision, DuplexError>> + Send>,
->;
-
-/// Resolver that posts AskUserQuestion needs onto a channel (no stack borrows).
-fn make_channel_resolver(
-    tx: mpsc::UnboundedSender<ChoiceNeed>,
-) -> impl FnMut(String, String, Value) -> ChoiceResolveFuture {
-    move |request_id: String, tool_name: String, tool_input: Value| {
-        let tx = tx.clone();
-        Box::pin(async move {
-            if tool_name != ASK_USER_QUESTION {
-                return Ok(ask_user::auto_allow_ordinary_tool());
-            }
-            let (reply_tx, reply_rx) = oneshot::channel();
-            tx.send(ChoiceNeed {
-                request_id,
-                tool_name,
-                tool_input,
-                reply: reply_tx,
-            })
-            .map_err(|_| DuplexError::Process("parent choice channel closed".into()))?;
-            reply_rx
-                .await
-                .map_err(|_| DuplexError::Process("parent choice dropped".into()))
-        })
-    }
-}
-
-/// Issue `session/request_permission` to the parent and wait for its JSON-RPC result.
-async fn service_parent_choice<R, W>(
-    control_request_id: &str,
-    tool_name: &str,
-    tool_input: &Value,
-    parent_reader: &mut R,
-    write_acp: &mut W,
-    session_id: &str,
-    next_req_id: &mut u64,
-) -> Result<PermissionDecision, AgentError>
-where
-    R: tokio::io::AsyncBufRead + Unpin + Send,
-    W: FnMut(Value) -> Result<(), AgentError> + Send,
-{
-    if tool_name != ASK_USER_QUESTION {
-        return Ok(ask_user::auto_allow_ordinary_tool());
-    }
-    let (question, options) = decode_ask_user_input(tool_input);
-    if options.is_empty() {
-        return Ok(decision_from_cancelled());
-    }
-    let rpc_id = {
-        let id = *next_req_id;
-        *next_req_id += 1;
-        id
-    };
-    let tool_call_id = format!("ask-user-{control_request_id}");
-    let params =
-        permission_request_params(session_id, &tool_call_id, question.as_deref(), &options);
-    write_acp(json!({
-        "jsonrpc": "2.0",
-        "id": rpc_id,
-        "method": "session/request_permission",
-        "params": params,
-    }))?;
-
-    let mut line = String::new();
-    loop {
-        line.clear();
-        let n = parent_reader
-            .read_line(&mut line)
-            .await
-            .map_err(|e| AgentError::Process(format!("read parent: {e}")))?;
-        if n == 0 {
-            return Err(AgentError::Process(
-                "parent closed stdin while awaiting user choice".into(),
-            ));
-        }
-        let msg: Value = match serde_json::from_str(line.trim_end()) {
-            Ok(v) => v,
-            Err(_) => continue,
-        };
-        if msg.get("method").is_some() {
-            continue;
-        }
-        if msg.get("id") != Some(&json!(rpc_id)) {
-            continue;
-        }
-        return Ok(map_parent_permission_result(
-            &msg,
-            tool_input,
-            question.as_deref().unwrap_or(""),
-            &options,
-        ));
-    }
-}
-
 /// Map a parent `session/request_permission` JSON-RPC result to a Claude decision.
 fn map_parent_permission_result(
     msg: &Value,
@@ -616,7 +720,7 @@ fn map_parent_permission_result(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::claude::duplex::ClaudeSpawnArgs;
+    use crate::claude::counting_factory;
     use std::process::Stdio;
     use std::sync::Arc;
     use std::sync::Mutex;
@@ -625,7 +729,7 @@ mod tests {
 
     /// Scripted Claude peer for `python3 -c` (stdin is the duplex pipe).
     const SCRIPTED_CLAUDE_PY: &str = r#"
-import json, sys, os
+import json, sys, os, select, time
 resume = os.environ.get("RESUME") or None
 if resume == "":
     resume = None
@@ -637,6 +741,14 @@ if resume == "missing-session-id":
     }), flush=True)
     sys.exit(1)
 session_id = resume or "claude-native-sess-1"
+def say(text):
+    print(json.dumps({
+        "type": "stream_event",
+        "event": {
+            "type": "content_block_delta",
+            "delta": {"type": "text_delta", "text": text},
+        },
+    }), flush=True)
 print(json.dumps({
     "type": "system",
     "subtype": "init",
@@ -657,6 +769,14 @@ for line in sys.stdin:
         for b in content:
             if b.get("type") == "text":
                 text += b.get("text") or ""
+    if text.startswith("TASK:"):
+        print(json.dumps({
+            "type": "system",
+            "subtype": "task_started",
+            "task_id": "t1",
+            "tool_use_id": "call-1",
+            "description": "Run build",
+        }), flush=True)
     if text.startswith("TOOL:"):
         print(json.dumps({
             "type": "assistant",
@@ -693,6 +813,49 @@ for line in sys.stdin:
         "session_id": session_id,
         "result": "ok",
     }), flush=True)
+    # After the result: a background task finishes, or Claude exits.
+    if "LATE" in text:
+        print(json.dumps({
+            "type": "system",
+            "subtype": "task_notification",
+            "task_id": "t1",
+            "status": "completed",
+            "summary": "Build passed",
+        }), flush=True)
+    if text.startswith("EXIT:"):
+        sys.exit(0)
+    if text.startswith("SELF:"):
+        # A turn Claude starts on its own after the prompt's result. With
+        # RELEASE_FILE set, it stays open until that file exists, then reports
+        # whether a user line was written to it meanwhile.
+        say("self-turn")
+        release = os.environ.get("RELEASE_FILE")
+        if release:
+            while not os.path.exists(release):
+                time.sleep(0.02)
+            if select.select([sys.stdin], [], [], 0)[0]:
+                say("early-prompt")
+        print(json.dumps({"type": "result", "subtype": "success", "is_error": False,
+                          "session_id": session_id, "result": "ok"}), flush=True)
+    if text.startswith("ASK:"):
+        # An agent turn that asks a question, then says how it was answered.
+        say("asking")
+        print(json.dumps({
+            "type": "control_request",
+            "request_id": "q1",
+            "request": {
+                "subtype": "can_use_tool",
+                "tool_name": "AskUserQuestion",
+                "input": {"questions": [{
+                    "question": "Pick one",
+                    "options": [{"label": "A"}, {"label": "B"}],
+                }]},
+            },
+        }), flush=True)
+        reply = json.loads(sys.stdin.readline())
+        say("answer:" + reply["response"]["response"]["behavior"])
+        print(json.dumps({"type": "result", "subtype": "success", "is_error": False,
+                          "session_id": session_id, "result": "ok"}), flush=True)
 "#;
 
     fn scripted_command(args: &ClaudeSpawnArgs) -> Command {
@@ -757,7 +920,8 @@ for line in sys.stdin:
     #[tokio::test]
     async fn opening_new_session_does_not_start_claude_before_first_prompt() {
         let counter = Arc::new(AtomicUsize::new(0));
-        let mut agent = Agent::with_counting_factory(scripted_factory(), Arc::clone(&counter));
+        let (mut agent, _parent) =
+            agent_with(counting_factory(scripted_factory(), Arc::clone(&counter)));
         let created = agent
             .session_new(&json!({ "cwd": std::env::temp_dir().to_string_lossy() }))
             .await
@@ -776,24 +940,101 @@ for line in sys.stdin:
         agent.cancel(None).await;
     }
 
+    /// Parent side of the agent loop: requests go in as lines, and every
+    /// JSON-RPC line the agent writes comes back out.
+    struct Parent {
+        tx: mpsc::UnboundedSender<String>,
+        rx: mpsc::UnboundedReceiver<String>,
+        out: mpsc::UnboundedReceiver<Value>,
+        next_id: u64,
+    }
+
+    fn agent_with(factory: ClaudeSpawnFactory) -> (Agent, Parent) {
+        let (out_tx, out) = mpsc::unbounded_channel();
+        let (tx, rx) = mpsc::unbounded_channel();
+        let parent = Parent {
+            tx,
+            rx,
+            out,
+            next_id: 1,
+        };
+        (Agent::with_factory(factory, true, out_tx), parent)
+    }
+
+    impl Parent {
+        /// Send a JSON-RPC request; returns its id.
+        fn request(&mut self, method: &str, params: Value) -> u64 {
+            let id = self.next_id;
+            self.next_id += 1;
+            let msg = json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params });
+            self.tx.send(msg.to_string()).unwrap();
+            id
+        }
+
+        /// Step `agent` until it writes a line matching `pick`. Returns the
+        /// lines written before it, and the match.
+        async fn until(
+            &mut self,
+            agent: &mut Agent,
+            mut pick: impl FnMut(&Value) -> bool,
+        ) -> (Vec<Value>, Value) {
+            let Parent { rx, out, .. } = self;
+            let mut seen = Vec::new();
+            let found = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                loop {
+                    while let Ok(msg) = out.try_recv() {
+                        if pick(&msg) {
+                            return msg;
+                        }
+                        seen.push(msg);
+                    }
+                    assert!(agent.step(rx).await, "parent closed");
+                }
+            })
+            .await
+            .expect("agent output");
+            (seen, found)
+        }
+
+        /// Step `agent` until it emits a `session/update` matching `pick`.
+        async fn until_update(
+            &mut self,
+            agent: &mut Agent,
+            mut pick: impl FnMut(&Value) -> bool,
+        ) -> (Vec<Value>, Value) {
+            self.until(agent, |m| {
+                m["method"] == "session/update" && pick(&m["params"]["update"])
+            })
+            .await
+        }
+    }
+
+    /// Prompt through the loop. Returns the `session/update` params written
+    /// before the reply and the prompt result, or the JSON-RPC error.
     async fn prompt_collecting(
         agent: &mut Agent,
+        parent: &mut Parent,
         params: Value,
-    ) -> Result<(Vec<Value>, Value), AgentError> {
-        let mut updates = Vec::new();
-        let mut sink = |u: Value| updates.push(u);
-        let mut parent = tokio::io::BufReader::new(tokio::io::empty());
-        let mut write = |_m: Value| -> Result<(), AgentError> { Ok(()) };
-        let result = agent
-            .run_prompt(&params, &mut sink, &mut parent, &mut write)
-            .await?;
-        Ok((updates, result))
+    ) -> Result<(Vec<Value>, Value), Value> {
+        let id = parent.request("session/prompt", params);
+        let (seen, reply) = parent
+            .until(agent, |m| m["id"] == id && m.get("method").is_none())
+            .await;
+        let updates = seen
+            .into_iter()
+            .filter(|m| m["method"] == "session/update")
+            .map(|m| m["params"].clone())
+            .collect();
+        match reply.get("result") {
+            Some(result) => Ok((updates, result.clone())),
+            None => Err(reply["error"].clone()),
+        }
     }
 
     /// @spec harness/claude Session lifecycle and native session ids: A turn without a prior session opens a new session and surfaces Claude's native session id
     #[tokio::test]
     async fn turn_without_prior_session_surfaces_native_id() {
-        let mut agent = Agent::with_factory(scripted_factory(), true);
+        let (mut agent, mut parent) = agent_with(scripted_factory());
         let created = agent
             .session_new(&json!({ "cwd": std::env::temp_dir().to_string_lossy() }))
             .await
@@ -803,6 +1044,7 @@ for line in sys.stdin:
 
         let (updates, result) = prompt_collecting(
             &mut agent,
+            &mut parent,
             json!({
                 "sessionId": provisional,
                 "prompt": [{ "type": "text", "text": "hi" }],
@@ -831,12 +1073,13 @@ for line in sys.stdin:
     /// @spec harness/claude Session lifecycle and native session ids: A turn with a prior Claude session id resumes that id
     #[tokio::test]
     async fn turn_with_prior_session_resumes_id() {
-        let mut agent = Agent::with_factory(scripted_factory(), true);
+        let (mut agent, mut parent) = agent_with(scripted_factory());
         let cwd = std::env::temp_dir().to_string_lossy().to_string();
         let created = agent.session_new(&json!({ "cwd": cwd })).await.unwrap();
         let provisional = created["sessionId"].as_str().unwrap().to_string();
         let (_, result) = prompt_collecting(
             &mut agent,
+            &mut parent,
             json!({
                 "sessionId": provisional,
                 "prompt": [{ "type": "text", "text": "first" }],
@@ -853,7 +1096,8 @@ for line in sys.stdin:
 
         // Cold load records resume without spawning.
         let counter = Arc::new(AtomicUsize::new(0));
-        let mut agent = Agent::with_counting_factory(scripted_factory(), Arc::clone(&counter));
+        let (mut agent, mut parent) =
+            agent_with(counting_factory(scripted_factory(), Arc::clone(&counter)));
         agent
             .session_load(&json!({
                 "sessionId": native,
@@ -866,6 +1110,7 @@ for line in sys.stdin:
 
         prompt_collecting(
             &mut agent,
+            &mut parent,
             json!({
                 "sessionId": native,
                 "prompt": [{ "type": "text", "text": "resume" }],
@@ -885,7 +1130,8 @@ for line in sys.stdin:
     #[tokio::test]
     async fn second_main_turn_reuses_inner_claude() {
         let counter = Arc::new(AtomicUsize::new(0));
-        let mut agent = Agent::with_counting_factory(scripted_factory(), Arc::clone(&counter));
+        let (mut agent, mut parent) =
+            agent_with(counting_factory(scripted_factory(), Arc::clone(&counter)));
         let cwd = std::env::temp_dir().to_string_lossy().to_string();
         let sid = agent.session_new(&json!({ "cwd": &cwd })).await.unwrap()["sessionId"]
             .as_str()
@@ -895,6 +1141,7 @@ for line in sys.stdin:
 
         let (_, result) = prompt_collecting(
             &mut agent,
+            &mut parent,
             json!({
                 "sessionId": sid,
                 "prompt": [{ "type": "text", "text": "one" }],
@@ -910,6 +1157,7 @@ for line in sys.stdin:
 
         prompt_collecting(
             &mut agent,
+            &mut parent,
             json!({
                 "sessionId": live,
                 "prompt": [{ "type": "text", "text": "two" }],
@@ -920,6 +1168,7 @@ for line in sys.stdin:
         // Provisional id also still routes to hot after rebind.
         prompt_collecting(
             &mut agent,
+            &mut parent,
             json!({
                 "sessionId": sid,
                 "prompt": [{ "type": "text", "text": "three" }],
@@ -939,7 +1188,8 @@ for line in sys.stdin:
     #[tokio::test]
     async fn after_cancel_later_turn_may_respawn_and_resume() {
         let counter = Arc::new(AtomicUsize::new(0));
-        let mut agent = Agent::with_counting_factory(scripted_factory(), Arc::clone(&counter));
+        let (mut agent, mut parent) =
+            agent_with(counting_factory(scripted_factory(), Arc::clone(&counter)));
         let cwd = std::env::temp_dir().to_string_lossy().to_string();
         let sid = agent.session_new(&json!({ "cwd": &cwd })).await.unwrap()["sessionId"]
             .as_str()
@@ -947,6 +1197,7 @@ for line in sys.stdin:
             .to_string();
         let (_, result) = prompt_collecting(
             &mut agent,
+            &mut parent,
             json!({
                 "sessionId": sid,
                 "prompt": [{ "type": "text", "text": "before-cancel" }],
@@ -963,6 +1214,7 @@ for line in sys.stdin:
 
         prompt_collecting(
             &mut agent,
+            &mut parent,
             json!({
                 "sessionId": native,
                 "prompt": [{ "type": "text", "text": "after-cancel" }],
@@ -983,7 +1235,7 @@ for line in sys.stdin:
 
     #[tokio::test]
     async fn missing_session_prompt_is_not_found() {
-        let mut agent = Agent::with_factory(scripted_factory(), true);
+        let (mut agent, mut parent) = agent_with(scripted_factory());
         // Cold load does not spawn; miss is detected on first prompt resume.
         agent
             .session_load(&json!({
@@ -992,70 +1244,47 @@ for line in sys.stdin:
             }))
             .await
             .unwrap();
-        let mut sink = |_u: Value| {};
-        let mut parent = tokio::io::BufReader::new(tokio::io::empty());
-        let mut write = |_m: Value| -> Result<(), AgentError> { Ok(()) };
-        let err = agent
-            .run_prompt(
-                &json!({
-                    "sessionId": "missing-session-id",
-                    "prompt": [{ "type": "text", "text": "hi" }],
-                }),
-                &mut sink,
-                &mut parent,
-                &mut write,
-            )
-            .await
-            .unwrap_err();
-        assert!(matches!(err, AgentError::SessionNotFound(_)));
+        let err = prompt_collecting(
+            &mut agent,
+            &mut parent,
+            json!({
+                "sessionId": "missing-session-id",
+                "prompt": [{ "type": "text", "text": "hi" }],
+            }),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err["data"]["code"], "FS_NOT_FOUND", "{err}");
     }
 
     /// @spec harness/claude Profile-compatible event emission: Profile updates are delivered to the host before the turn completes
     #[tokio::test]
     async fn profile_updates_delivered_before_turn_completes() {
-        // Scripted peer that emits text before result; sink must see the update
-        // while run_prompt is still running (before it returns the result).
-        let mut agent = Agent::with_factory(scripted_factory(), true);
+        // Scripted peer that emits text before result; the parent must see the
+        // update before the prompt's reply.
+        let (mut agent, mut parent) = agent_with(scripted_factory());
         let created = agent
             .session_new(&json!({ "cwd": std::env::temp_dir().to_string_lossy() }))
             .await
             .unwrap();
         let sid = created["sessionId"].as_str().unwrap().to_string();
 
-        let saw_update_before_return = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let result_returned = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let flag = Arc::clone(&saw_update_before_return);
-        let done = Arc::clone(&result_returned);
-        let mut sink = move |u: Value| {
-            if u["update"]["sessionUpdate"] == "agent_message_chunk" {
-                // run_prompt has not returned yet if this fires first.
-                assert!(
-                    !done.load(AtomicOrdering::SeqCst),
-                    "session/update must arrive before prompt result"
-                );
-                flag.store(true, AtomicOrdering::SeqCst);
-            }
-        };
+        let id = parent.request(
+            "session/prompt",
+            json!({
+                "sessionId": sid,
+                "prompt": [{ "type": "text", "text": "stream-me" }],
+            }),
+        );
+        let (before_reply, reply) = parent
+            .until(&mut agent, |m| m["id"] == id && m.get("method").is_none())
+            .await;
 
-        let mut parent = tokio::io::BufReader::new(tokio::io::empty());
-        let mut write = |_m: Value| -> Result<(), AgentError> { Ok(()) };
-        let result = agent
-            .run_prompt(
-                &json!({
-                    "sessionId": sid,
-                    "prompt": [{ "type": "text", "text": "stream-me" }],
-                }),
-                &mut sink,
-                &mut parent,
-                &mut write,
-            )
-            .await
-            .unwrap();
-        result_returned.store(true, AtomicOrdering::SeqCst);
-
-        assert_eq!(result["stopReason"], "end_turn");
+        assert_eq!(reply["result"]["stopReason"], "end_turn");
         assert!(
-            saw_update_before_return.load(AtomicOrdering::SeqCst),
+            before_reply
+                .iter()
+                .any(|m| m["params"]["update"]["sessionUpdate"] == "agent_message_chunk"),
             "host must receive a profile update before the turn's prompt result"
         );
         agent.cancel(None).await;
@@ -1077,7 +1306,7 @@ for line in sys.stdin:
     #[tokio::test]
     async fn hot_process_follows_the_prompts_model_and_effort() {
         let log = Arc::new(Mutex::new(Vec::new()));
-        let mut agent = Agent::with_factory(recording_factory(Arc::clone(&log)), true);
+        let (mut agent, mut parent) = agent_with(recording_factory(Arc::clone(&log)));
         let cwd = std::env::temp_dir().to_string_lossy().to_string();
         let sid = agent.session_new(&json!({ "cwd": &cwd })).await.unwrap()["sessionId"]
             .as_str()
@@ -1087,6 +1316,7 @@ for line in sys.stdin:
         // GIVEN a duplex-hot process spawned with a model and an effort level.
         let (_, opened) = prompt_collecting(
             &mut agent,
+            &mut parent,
             prompt_with_model(&sid, "open", "claude-sonnet-5-5", Some("medium")),
         )
         .await
@@ -1107,6 +1337,7 @@ for line in sys.stdin:
         // WHEN a later main prompt matches that spawn.
         prompt_collecting(
             &mut agent,
+            &mut parent,
             prompt_with_model(&native, "match", "claude-sonnet-5-5", Some("medium")),
         )
         .await
@@ -1131,6 +1362,7 @@ for line in sys.stdin:
         for (model, effort) in cases {
             prompt_collecting(
                 &mut agent,
+                &mut parent,
                 prompt_with_model(&native, "next", model, effort),
             )
             .await
@@ -1150,6 +1382,254 @@ for line in sys.stdin:
             );
         }
         assert_eq!(log.lock().unwrap().len(), 4);
+        agent.cancel(None).await;
+    }
+
+    /// @spec harness/claude Duplex main heat: A respawn reports its running tasks as cancelled before ending the process
+    #[tokio::test]
+    async fn respawn_reports_running_tasks_as_cancelled() {
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let (mut agent, mut parent) = agent_with(recording_factory(Arc::clone(&log)));
+        let cwd = std::env::temp_dir().to_string_lossy().to_string();
+        let sid = agent.session_new(&json!({ "cwd": &cwd })).await.unwrap()["sessionId"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        // GIVEN a duplex-hot process with a task that started and has not finished.
+        let (started, opened) = prompt_collecting(
+            &mut agent,
+            &mut parent,
+            prompt_with_model(&sid, "TASK:go", "claude-sonnet-5-5", None),
+        )
+        .await
+        .unwrap();
+        let native = opened["sessionId"].as_str().unwrap().to_string();
+        assert!(started.iter().any(|u| u["update"]["state"] == "running"));
+
+        // WHEN a main prompt changes the model.
+        let (updates, _) = prompt_collecting(
+            &mut agent,
+            &mut parent,
+            prompt_with_model(&native, "next", "claude-opus", None),
+        )
+        .await
+        .unwrap();
+
+        // THEN a cancelled update for that task precedes the resumed turn's output.
+        let cancelled = updates
+            .iter()
+            .position(|u| u["update"]["state"] == "cancelled" && u["update"]["taskId"] == "t1")
+            .expect("cancelled task update");
+        assert_eq!(updates[cancelled]["update"]["title"], "Run build");
+        assert_eq!(updates[cancelled]["update"]["parentToolCallId"], "call-1");
+        let output = updates
+            .iter()
+            .position(|u| u["update"]["sessionUpdate"] == "agent_message_chunk")
+            .expect("resumed turn output");
+        assert!(cancelled < output);
+
+        // AND the same native session id is resumed.
+        {
+            let spawns = log.lock().unwrap();
+            assert_eq!(spawns.len(), 2);
+            assert_eq!(spawns[1].resume.as_deref(), Some(native.as_str()));
+        }
+        agent.cancel(None).await;
+    }
+
+    /// @spec harness/claude Between-prompt streaming: Output after a prompt's result is forwarded while idle
+    #[tokio::test]
+    async fn output_after_a_prompts_result_is_forwarded_while_idle() {
+        let (mut agent, mut parent) = agent_with(scripted_factory());
+        let cwd = std::env::temp_dir().to_string_lossy().to_string();
+        let sid = agent.session_new(&json!({ "cwd": &cwd })).await.unwrap()["sessionId"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        // GIVEN a prompt whose result has been answered, and no prompt pending.
+        let (_, result) = prompt_collecting(
+            &mut agent,
+            &mut parent,
+            json!({ "sessionId": sid, "prompt": [{ "type": "text", "text": "TASK:LATE" }] }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(result["stopReason"], "end_turn");
+
+        // WHEN Claude reports a task notification. THEN the agent emits the
+        // matching task update, with no further request from the parent.
+        let (_, update) = parent
+            .until_update(&mut agent, |u| u["sessionUpdate"] == "task")
+            .await;
+        let update = &update["params"]["update"];
+        assert_eq!(update["taskId"], "t1");
+        assert_eq!(update["state"], "completed");
+        assert_eq!(update["summary"], "Build passed");
+        agent.cancel(None).await;
+    }
+
+    /// @spec harness/claude Between-prompt streaming: Claude exiting while idle reports process end
+    #[tokio::test]
+    async fn claude_exiting_while_idle_reports_process_end() {
+        let (mut agent, mut parent) = agent_with(scripted_factory());
+        let cwd = std::env::temp_dir().to_string_lossy().to_string();
+        let sid = agent.session_new(&json!({ "cwd": &cwd })).await.unwrap()["sessionId"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        // GIVEN a duplex-hot Claude process with no prompt pending.
+        prompt_collecting(
+            &mut agent,
+            &mut parent,
+            json!({ "sessionId": sid, "prompt": [{ "type": "text", "text": "EXIT:" }] }),
+        )
+        .await
+        .unwrap();
+        assert!(agent.has_hot_claude());
+
+        // WHEN the claude process exits without a cancel.
+        let (_, ended) = parent
+            .until_update(&mut agent, |u| u["sessionUpdate"] == "process_ended")
+            .await;
+
+        // THEN the agent emits process_ended AND drops duplex heat.
+        assert_eq!(ended["params"]["sessionId"], "claude-native-sess-1");
+        assert!(!agent.has_hot_claude());
+    }
+
+    fn is_text(update: &Value, text: &str) -> bool {
+        update["sessionUpdate"] == "agent_message_chunk" && update["content"]["text"] == text
+    }
+
+    fn is_agent_turn(update: &Value, state: &str) -> bool {
+        update["sessionUpdate"] == "agent_turn" && update["state"] == state
+    }
+
+    /// Open a session and run one prompt to its reply; returns the session id.
+    async fn prompt_once(agent: &mut Agent, parent: &mut Parent, text: &str) -> String {
+        let cwd = std::env::temp_dir().to_string_lossy().to_string();
+        let sid = agent.session_new(&json!({ "cwd": &cwd })).await.unwrap()["sessionId"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let (_, result) = prompt_collecting(
+            agent,
+            parent,
+            json!({ "sessionId": sid, "prompt": [{ "type": "text", "text": text }] }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(result["stopReason"], "end_turn");
+        result["sessionId"].as_str().unwrap_or(&sid).to_string()
+    }
+
+    /// @spec harness/claude Between-prompt streaming: A turn Claude starts on its own is bracketed
+    #[tokio::test]
+    async fn a_turn_claude_starts_on_its_own_is_bracketed() {
+        // GIVEN a duplex-hot Claude process with no prompt pending.
+        let (mut agent, mut parent) = agent_with(scripted_factory());
+        prompt_once(&mut agent, &mut parent, "SELF:").await;
+
+        // WHEN Claude produces turn output and then a result.
+        let (before, started) = parent
+            .until_update(&mut agent, |u| is_agent_turn(u, "started"))
+            .await;
+        let (inside, ended) = parent
+            .until_update(&mut agent, |u| is_agent_turn(u, "ended"))
+            .await;
+
+        // THEN agent turn started precedes that output, the output is an
+        // ordinary profile update, and agent turn ended comes at the result.
+        assert!(
+            !before
+                .iter()
+                .any(|m| is_text(&m["params"]["update"], "self-turn"))
+        );
+        assert!(
+            inside
+                .iter()
+                .any(|m| is_text(&m["params"]["update"], "self-turn"))
+        );
+        assert_eq!(started["params"]["sessionId"], "claude-native-sess-1");
+        assert_eq!(ended["params"]["sessionId"], "claude-native-sess-1");
+        agent.cancel(None).await;
+    }
+
+    /// @spec harness/claude Between-prompt streaming: A prompt arriving during an agent turn waits for that turn
+    #[tokio::test]
+    async fn a_prompt_arriving_during_an_agent_turn_waits_for_that_turn() {
+        let dir = tempfile::tempdir().unwrap();
+        let release = dir.path().join("release");
+        let factory: ClaudeSpawnFactory = Arc::new({
+            let release = release.clone();
+            move |args: &ClaudeSpawnArgs| {
+                let mut cmd = scripted_command(args);
+                cmd.env("RELEASE_FILE", &release);
+                cmd
+            }
+        });
+        let (mut agent, mut parent) = agent_with(factory);
+        let native = prompt_once(&mut agent, &mut parent, "SELF:").await;
+
+        // GIVEN a turn Claude started on its own that has not reached its result.
+        parent
+            .until_update(&mut agent, |u| is_text(u, "self-turn"))
+            .await;
+
+        // WHEN the parent sends a prompt.
+        let id = parent.request(
+            "session/prompt",
+            json!({ "sessionId": native, "prompt": [{ "type": "text", "text": "next" }] }),
+        );
+        assert!(agent.step(&mut parent.rx).await);
+        std::fs::write(&release, b"go").unwrap();
+        let (seen, reply) = parent
+            .until(&mut agent, |m| m["id"] == id && m.get("method").is_none())
+            .await;
+
+        // THEN the prompt reaches Claude only after the agent turn's result,
+        // AND its reply comes at the result of its own turn.
+        let updates: Vec<&Value> = seen.iter().map(|m| &m["params"]["update"]).collect();
+        assert!(!updates.iter().any(|u| is_text(u, "early-prompt")));
+        let ended = updates
+            .iter()
+            .position(|u| is_agent_turn(u, "ended"))
+            .expect("agent turn ended");
+        let echo = updates
+            .iter()
+            .position(|u| is_text(u, "echo:next"))
+            .expect("prompt's own output");
+        assert!(ended < echo);
+        assert_eq!(reply["result"]["stopReason"], "end_turn");
+        agent.cancel(None).await;
+    }
+
+    /// @spec harness/claude Between-prompt streaming: AskUserQuestion during an agent turn is dismissed
+    #[tokio::test]
+    async fn ask_user_question_during_an_agent_turn_is_dismissed() {
+        // GIVEN a turn Claude started on its own.
+        let (mut agent, mut parent) = agent_with(scripted_factory());
+        prompt_once(&mut agent, &mut parent, "ASK:").await;
+
+        // WHEN Claude issues an AskUserQuestion request.
+        let (seen, _) = parent
+            .until_update(&mut agent, |u| is_agent_turn(u, "ended"))
+            .await;
+
+        // THEN it is completed without accepting the questionnaire, AND no
+        // parent choice is issued.
+        assert!(
+            seen.iter()
+                .any(|m| is_text(&m["params"]["update"], "answer:deny"))
+        );
+        assert!(
+            !seen
+                .iter()
+                .any(|m| m["method"] == "session/request_permission")
+        );
         agent.cancel(None).await;
     }
 
@@ -1231,10 +1711,11 @@ for line in sys.stdin:
         std::fs::create_dir_all(&dir).unwrap();
         let inflight = dir.join("inflight");
         let release = dir.join("release");
-        let mut agent = Agent::with_factory(
-            holding_factory(Arc::clone(&log), inflight.clone(), release.clone()),
-            true,
-        );
+        let (mut agent, mut parent) = agent_with(holding_factory(
+            Arc::clone(&log),
+            inflight.clone(),
+            release.clone(),
+        ));
         let cwd = std::env::temp_dir().to_string_lossy().to_string();
         let sid = agent.session_new(&json!({ "cwd": &cwd })).await.unwrap()["sessionId"]
             .as_str()
@@ -1244,8 +1725,8 @@ for line in sys.stdin:
         // GIVEN an in-flight Claude main turn.
         let params = prompt_with_model(&sid, "running", "claude-sonnet-5-5", Some("medium"));
         let running = tokio::spawn(async move {
-            let outcome = prompt_collecting(&mut agent, params).await;
-            (outcome, agent)
+            let outcome = prompt_collecting(&mut agent, &mut parent, params).await;
+            (outcome, agent, parent)
         });
         tokio::time::timeout(std::time::Duration::from_secs(5), async {
             while !inflight.exists() {
@@ -1267,10 +1748,11 @@ for line in sys.stdin:
         );
 
         std::fs::write(&release, b"go").unwrap();
-        let (outcome, mut agent) = tokio::time::timeout(std::time::Duration::from_secs(5), running)
-            .await
-            .expect("in-flight turn should finish")
-            .unwrap();
+        let (outcome, mut agent, mut parent) =
+            tokio::time::timeout(std::time::Duration::from_secs(5), running)
+                .await
+                .expect("in-flight turn should finish")
+                .unwrap();
         let (_updates, result) = outcome.unwrap();
         assert_eq!(result["stopReason"], "end_turn");
         assert_eq!(log.lock().unwrap().len(), 1);
@@ -1282,6 +1764,7 @@ for line in sys.stdin:
         // The new model and effort apply on the following prompt.
         prompt_collecting(
             &mut agent,
+            &mut parent,
             prompt_with_model(&native, "later", changed_model, Some(changed_effort)),
         )
         .await
@@ -1303,7 +1786,7 @@ for line in sys.stdin:
     #[tokio::test]
     async fn title_or_reply_oneshot_leaves_the_main_hot_process_in_place() {
         let main_log = Arc::new(Mutex::new(Vec::new()));
-        let mut main = Agent::with_factory(recording_factory(Arc::clone(&main_log)), true);
+        let (mut main, mut main_parent) = agent_with(recording_factory(Arc::clone(&main_log)));
         let cwd = std::env::temp_dir().to_string_lossy().to_string();
         let sid = main.session_new(&json!({ "cwd": &cwd })).await.unwrap()["sessionId"]
             .as_str()
@@ -1312,6 +1795,7 @@ for line in sys.stdin:
         // GIVEN a duplex-hot Claude main process.
         prompt_collecting(
             &mut main,
+            &mut main_parent,
             prompt_with_model(&sid, "main", "claude-sonnet-5-5", Some("medium")),
         )
         .await
@@ -1322,7 +1806,8 @@ for line in sys.stdin:
         // WHEN a title-summary or reply-suggestion oneshot runs. Those sends
         // are a separate agent process and omit effort (AcpTurn::prompt).
         let oneshot_log = Arc::new(Mutex::new(Vec::new()));
-        let mut oneshot = Agent::with_factory(recording_factory(Arc::clone(&oneshot_log)), true);
+        let (mut oneshot, mut oneshot_parent) =
+            agent_with(recording_factory(Arc::clone(&oneshot_log)));
         let oneshot_sid = oneshot.session_new(&json!({ "cwd": &cwd })).await.unwrap()["sessionId"]
             .as_str()
             .unwrap()
@@ -1331,6 +1816,7 @@ for line in sys.stdin:
         for text in ["title summary of the opening message", "reply suggestion"] {
             let (_, result) = prompt_collecting(
                 &mut oneshot,
+                &mut oneshot_parent,
                 prompt_with_model(&live, text, "claude-haiku-4-5", None),
             )
             .await

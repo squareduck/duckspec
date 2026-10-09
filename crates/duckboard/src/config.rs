@@ -169,18 +169,37 @@ pub fn set_config_dir_override(dir: PathBuf) {
     CONFIG_DIR_OVERRIDE.with(|c| *c.borrow_mut() = Some(dir));
 }
 
-/// Test-only: drop a [`set_config_dir_override`] so later tests on this thread
-/// use the real config directory.
+/// Test-only: drop a [`set_config_dir_override`] so later tests on this
+/// thread use the per-process scratch directory.
 #[cfg(test)]
 pub fn clear_config_dir_override() {
     CONFIG_DIR_OVERRIDE.with(|c| *c.borrow_mut() = None);
 }
 
+/// Test-only: install `dir` as this thread's override (or clear it with
+/// `None`), returning the previous one so callers can restore it.
+#[cfg(test)]
+pub fn replace_config_dir_override(dir: Option<PathBuf>) -> Option<PathBuf> {
+    CONFIG_DIR_OVERRIDE.with(|c| c.replace(dir))
+}
+
+/// Test-only: per-process scratch config dir for tests that set no override.
+/// Tests must never resolve the real `~/.config/duckboard`: one that builds
+/// app state can load and save config, and the real file would be clobbered.
+#[cfg(test)]
+fn test_config_dir() -> PathBuf {
+    std::env::temp_dir().join(format!("duckboard-test-config-{}", std::process::id()))
+}
+
+#[cfg(test)]
 pub fn config_dir() -> PathBuf {
-    #[cfg(test)]
-    if let Some(dir) = CONFIG_DIR_OVERRIDE.with(|c| c.borrow().clone()) {
-        return dir;
-    }
+    CONFIG_DIR_OVERRIDE
+        .with(|c| c.borrow().clone())
+        .unwrap_or_else(test_config_dir)
+}
+
+#[cfg(not(test))]
+pub fn config_dir() -> PathBuf {
     dirs::home_dir()
         .expect("home directory must exist")
         .join(".config")

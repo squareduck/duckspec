@@ -9,7 +9,7 @@
 
 use serde_json::Value;
 
-use crate::event::{AgentEvent, Usage};
+use crate::event::{AgentEvent, TaskState, TaskUpdate, Usage};
 
 /// Translate one ACP profile `session/update` `params` payload into a neutral
 /// [`AgentEvent`], or `None` when the update carries nothing we surface.
@@ -54,6 +54,15 @@ pub fn map_update(params: &Value, context_window: Option<usize>) -> Option<Agent
                         output: tool_output(update),
                     });
                 }
+            Some("task") => return map_task(update).map(AgentEvent::TaskUpdate),
+            Some("agent_turn") => {
+                return match update.get("state").and_then(Value::as_str) {
+                    Some("started") => Some(AgentEvent::AgentTurnStarted),
+                    Some("ended") => Some(AgentEvent::AgentTurnEnded),
+                    _ => None,
+                };
+            }
+            Some("process_ended") => return Some(AgentEvent::ProcessEnded),
             _ => {}
         }
     }
@@ -70,6 +79,25 @@ pub fn map_update(params: &Value, context_window: Option<usize>) -> Option<Agent
     }
 
     None
+}
+
+/// A `task` update. Needs an id and a known state; the rest is optional.
+fn map_task(update: &Value) -> Option<TaskUpdate> {
+    let state = match update.get("state").and_then(Value::as_str)? {
+        "running" => TaskState::Running,
+        "completed" => TaskState::Completed,
+        "failed" => TaskState::Failed,
+        "cancelled" => TaskState::Cancelled,
+        _ => return None,
+    };
+    Some(TaskUpdate {
+        id: str_field(update, "taskId")?,
+        parent_tool_id: str_field(update, "parentToolCallId"),
+        title: title(update),
+        state,
+        progress: str_field(update, "progress"),
+        summary: str_field(update, "summary"),
+    })
 }
 
 /// Text of an `agent_message_chunk` / `agent_thought_chunk`: their `content` is
@@ -190,6 +218,61 @@ mod tests {
         // The result carries the same call id, linking it back to the use.
         assert_eq!(result_id, use_id);
         assert_eq!(output, "fn main() {}");
+    }
+
+    /// @spec harness/acp-client Profile event translation: A task update surfaces as a task event
+    #[test]
+    fn task_update_maps_to_task_event() {
+        let params = json!({
+            "sessionId": "s1",
+            "update": {
+                "sessionUpdate": "task",
+                "taskId": "t1",
+                "parentToolCallId": "call-1",
+                "title": "Run build",
+                "state": "running",
+                "progress": "compiling",
+                "summary": "so far so good"
+            }
+        });
+
+        match map_update(&params, None) {
+            Some(AgentEvent::TaskUpdate(task)) => assert_eq!(
+                task,
+                TaskUpdate {
+                    id: "t1".into(),
+                    parent_tool_id: Some("call-1".into()),
+                    title: "Run build".into(),
+                    state: TaskState::Running,
+                    progress: Some("compiling".into()),
+                    summary: Some("so far so good".into()),
+                }
+            ),
+            other => panic!("expected TaskUpdate, got {other:?}"),
+        }
+    }
+
+    /// @spec harness/acp-client Profile event translation: Session lifecycle updates surface as lifecycle events
+    #[test]
+    fn lifecycle_updates_map_to_lifecycle_events() {
+        let update = |body: Value| json!({ "sessionId": "s1", "update": body });
+
+        let started = update(json!({ "sessionUpdate": "agent_turn", "state": "started" }));
+        let ended = update(json!({ "sessionUpdate": "agent_turn", "state": "ended" }));
+        let process_ended = update(json!({ "sessionUpdate": "process_ended" }));
+
+        assert!(matches!(
+            map_update(&started, None),
+            Some(AgentEvent::AgentTurnStarted)
+        ));
+        assert!(matches!(
+            map_update(&ended, None),
+            Some(AgentEvent::AgentTurnEnded)
+        ));
+        assert!(matches!(
+            map_update(&process_ended, None),
+            Some(AgentEvent::ProcessEnded)
+        ));
     }
 
     /// @spec harness/acp-client Profile event translation: A usage update carries used tokens and the model's context window

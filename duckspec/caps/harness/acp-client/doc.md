@@ -34,7 +34,8 @@ session/prompt                 stream session/update → agent events
    │                           mid-turn agent→client requests (below)
    │                           (agent may rebind session id → surface again)
    │
-process stays up               (until cancel or handle shutdown)
+process stays up               updates keep flowing between turns
+                               (until cancel, handle shutdown, or process end)
 ```
 
 Initialize models may carry an effort scale, a default level plus the levels the agent
@@ -78,10 +79,14 @@ agent_thought_chunk        →   reasoning (separate channel)
 tool_call                  →   tool use  (id, name, input)
 tool_call_update (done)    →   tool result (same id, output)
 total-token telemetry      →   usage update (used + window)
+task                       →   task (id, parent, title, state, progress, summary)
+agent_turn started/ended   →   agent turn start / end
+process_ended              →   process end
 ```
 
 Missing optional shapes (for example reasoning chunks) simply produce no reasoning events;
-they do not fail the turn.
+they do not fail the turn. A harness with no background work never sends `task`,
+`agent_turn`, or `process_ended`.
 
 ## Session identity
 
@@ -96,3 +101,12 @@ session-not-found so the host can clear the id and open a fresh session.
 Title summaries and reply suggestions use the same ACP client machinery on a separate
 oneshot path (process heat and N=1 isolation are owned by the warm runtime capability).
 The client does not resume a prior oneshot conversation across those calls.
+
+## Between turns
+
+A hot main path is read continuously rather than only while a request waits for its
+response. Updates the agent sends while no turn is in progress are translated as usual and
+delivered right away. Agent→client requests that arrive while idle are completed without
+host UI, the same way the oneshot path completes them. If the agent child exits without a
+cancel, the client reports process end, whether or not a turn was in progress. A JSON-RPC
+line that arrives in several pieces is always delivered whole.

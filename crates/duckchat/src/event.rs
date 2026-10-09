@@ -44,10 +44,40 @@ pub enum AgentEvent {
     /// Mid-turn structured choice. Host must
     /// [`crate::worker::AgentHandle::answer_user_choice`] or turn cancel ends it.
     UserChoiceRequest(UserChoiceRequest),
+    /// A background task started, progressed, or reached a final state. May
+    /// arrive in any state, including between turns.
+    TaskUpdate(TaskUpdate),
+    /// The agent began a turn on its own, without a pending prompt.
+    AgentTurnStarted,
+    /// The agent's own turn ended.
+    AgentTurnEnded,
+    /// The agent process ended outside a cancel.
+    ProcessEnded,
     /// The agent finished its turn successfully.
     TurnComplete,
     /// An error occurred during the turn.
     Error(String),
+}
+
+/// A background task's current snapshot.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TaskUpdate {
+    pub id: String,
+    /// Tool call that spawned the task, when known.
+    pub parent_tool_id: Option<String>,
+    pub title: String,
+    pub state: TaskState,
+    pub progress: Option<String>,
+    pub summary: Option<String>,
+}
+
+/// Lifecycle state of a background task as the harness reports it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TaskState {
+    Running,
+    Completed,
+    Failed,
+    Cancelled,
 }
 
 /// One option in a mid-turn structured choice.

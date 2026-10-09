@@ -18,7 +18,7 @@ NOT imply a preference for another harness.
 - **THEN** that preference is stored as a global application setting for that harness
 
 > test: code
-> - crates/duckboard/src/config.rs:310
+> - crates/duckboard/src/config.rs:329
 
 ### Scenario: Preferences are keyed by harness not by project
 
@@ -28,7 +28,7 @@ NOT imply a preference for another harness.
 - **THEN** the same global preference for that harness is returned
 
 > test: code
-> - crates/duckboard/src/config.rs:327
+> - crates/duckboard/src/config.rs:346
 
 ## Requirement: Oneshot model resolution
 
@@ -48,7 +48,7 @@ for that harness when no default match applies.
 - **THEN** the resolved model is the configured id
 
 > test: code
-> - crates/duckboard/src/agent.rs:1196
+> - crates/duckboard/src/agent.rs:1208
 
 ### Scenario: Missing or unknown config falls back to string-match default then first catalog model
 
@@ -64,7 +64,7 @@ for that harness when no default match applies.
 - **AND** otherwise the resolved model is the first catalog model for that harness
 
 > test: code
-> - crates/duckboard/src/agent.rs:1213
+> - crates/duckboard/src/agent.rs:1225
 
 ## Requirement: Settings pickers when hints enabled
 
@@ -108,4 +108,4 @@ resolved oneshot model as the preferred model for the oneshot path.
 - **THEN** the oneshot path prefers that resolved model
 
 > test: code
-> - crates/duckboard/src/agent.rs:1241
+> - crates/duckboard/src/agent.rs:1253

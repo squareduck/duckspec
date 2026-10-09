@@ -20,7 +20,9 @@ use duckchat::{ModelEffort, ModelInfo, ModelRef};
 
 use crate::agent::SlashCommand;
 use crate::area::interaction::{self, SelectionContext};
-use crate::chat_store::{ChatSession, ContentBlock, EffortPin, Role};
+use crate::chat_store::{
+    BackgroundTask, BackgroundTaskState, ChatSession, ContentBlock, EffortPin, NoticeState, Role,
+};
 use crate::theme;
 use crate::widget::collapsible;
 use crate::widget::find;
@@ -69,6 +71,8 @@ pub enum Msg {
     },
     /// Copy the stored full body of a truncated user card.
     CopyFull(usize),
+    /// Scroll the transcript to a task's anchor (running indicator).
+    RevealTask(String),
 }
 
 // ── Model picker ─────────────────────────────────────────────────────────────
@@ -472,6 +476,10 @@ pub struct StatusInfo {
     pub is_awaiting_user: bool,
     /// 0 = no esc pressed, 1 = one esc pressed (waiting for second).
     pub esc_count: u8,
+    /// Running background work; `None` hides the strip above the composer.
+    pub running: Option<RunningIndicator>,
+    /// Whether Esc-Esc has a turn, task, or notice to stop.
+    pub cancel_available: bool,
     /// Picker options — one per provider model, grouped by harness.
     pub model_choices: Vec<ModelChoice>,
     /// The currently-selected picker entry (matched by `(harness, id)`).
@@ -493,6 +501,70 @@ pub struct StatusInfo {
     /// The selected model's context window. `None` when the model reports no
     /// window — the meter then shows the token count with no fill.
     pub context_max: Option<usize>,
+}
+
+// ── Running indicator ──────────────────────────────────────────────────────
+
+/// Strip above the composer while background tasks run. Shows and leads to
+/// the most recently started running task.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RunningIndicator {
+    pub count: usize,
+    pub task_id: String,
+    pub title: String,
+    pub progress: Option<String>,
+}
+
+/// The indicator for `session`, or `None` when no task is running.
+pub fn running_indicator(session: &ChatSession) -> Option<RunningIndicator> {
+    let count = session.running_tasks().count();
+    let latest = session.running_tasks().last()?;
+    Some(RunningIndicator {
+        count,
+        task_id: latest.id.clone(),
+        title: latest.title.clone(),
+        progress: latest.progress.clone(),
+    })
+}
+
+/// Example: `"2 tasks running · Run build — compiling"`.
+pub fn running_indicator_label(indicator: &RunningIndicator) -> String {
+    let count = if indicator.count == 1 {
+        "1 task running".to_string()
+    } else {
+        format!("{} tasks running", indicator.count)
+    };
+    let title = if indicator.title.is_empty() {
+        "Background task"
+    } else {
+        indicator.title.as_str()
+    };
+    match &indicator.progress {
+        Some(progress) => format!("{count} · {title} — {progress}"),
+        None => format!("{count} · {title}"),
+    }
+}
+
+/// Esc-Esc hint. With tasks running it names what cancel stops:
+/// `"esc esc stops 2 tasks"`.
+pub fn cancel_hint(esc_count: u8, running_tasks: usize) -> String {
+    if esc_count >= 2 {
+        return "cancelling\u{2026}".to_string();
+    }
+    let esc = if esc_count == 1 { "esc" } else { "esc esc" };
+    match running_tasks {
+        0 => format!("{esc} to cancel"),
+        1 => format!("{esc} stops 1 task"),
+        n => format!("{esc} stops {n} tasks"),
+    }
+}
+
+/// Block index of a task's anchor in the transcript (blocks map 1:1 to
+/// segments).
+pub fn task_anchor_block(session: &ChatSession, task_id: &str) -> Option<usize> {
+    build_transcript_segments(session)
+        .iter()
+        .position(|seg| matches!(seg, TranscriptSeg::Task { task } if task.id == task_id))
 }
 
 // ── Completion state ────────────────────────────────────────────────────────
@@ -538,6 +610,17 @@ pub enum TranscriptSeg {
     UserChoiceAnswer {
         text: String,
     },
+    /// A background task at its anchor, showing the session's current entry.
+    Task {
+        task: BackgroundTask,
+    },
+    /// One turn the harness started on its own; never an Answer.
+    Notice {
+        /// Linked task's title, when the notice has a link the session knows.
+        task_title: Option<String>,
+        state: NoticeState,
+        lines: Vec<String>,
+    },
 }
 
 /// One tool call inside an [`TranscriptSeg::Activity`] group.
@@ -570,9 +653,59 @@ pub fn build_transcript_segments(session: &ChatSession) -> Vec<TranscriptSeg> {
     let mut segs: Vec<TranscriptSeg> = Vec::new();
     // Within the open Activity: row order + id → index for pairing.
     let mut activity_index: HashMap<String, usize> = HashMap::new();
+    // Notice that notice-flagged content joins. A user message sent during
+    // an agent turn may sit between its pieces, so this is an index, not
+    // "the last segment".
+    let mut notice: Option<usize> = None;
+    // Task anchors met inside an open Activity. A harness reports a task
+    // between its spawning tool call and that call's result, so placing the
+    // anchor at once would split the group and orphan the result. They land
+    // right after the group instead.
+    let mut deferred_tasks: Vec<TranscriptSeg> = Vec::new();
 
     for msg in &session.messages {
         for cb in &msg.content {
+            let continues_activity = !msg.notice
+                && matches!(
+                    cb,
+                    ContentBlock::ToolUse { .. }
+                        | ContentBlock::ToolResult { .. }
+                        | ContentBlock::Task { .. }
+                );
+            if !continues_activity {
+                segs.append(&mut deferred_tasks);
+            }
+            if let ContentBlock::NoticeStart { task_id, state } = cb {
+                activity_index.clear();
+                notice = Some(segs.len());
+                segs.push(TranscriptSeg::Notice {
+                    task_title: task_id
+                        .as_deref()
+                        .and_then(|id| session.tasks.iter().find(|t| t.id == id))
+                        .map(|t| t.title.clone()),
+                    state: *state,
+                    lines: Vec::new(),
+                });
+                continue;
+            }
+            if let ContentBlock::Task { task_id } = cb {
+                if let Some(task) = session.tasks.iter().find(|t| &t.id == task_id) {
+                    let seg = TranscriptSeg::Task { task: task.clone() };
+                    if matches!(segs.last(), Some(TranscriptSeg::Activity { .. })) {
+                        deferred_tasks.push(seg);
+                    } else {
+                        activity_index.clear();
+                        segs.push(seg);
+                    }
+                }
+                continue;
+            }
+            if msg.notice
+                && let Some(idx) = notice
+            {
+                append_notice_content(&mut segs[idx], cb);
+                continue;
+            }
             match (msg.role, cb) {
                 (Role::User, ContentBlock::Text(t)) => {
                     activity_index.clear();
@@ -645,6 +778,8 @@ pub fn build_transcript_segments(session: &ChatSession) -> Vec<TranscriptSeg> {
                     activity_index.clear();
                     segs.push(TranscriptSeg::UserChoiceAnswer { text: text.clone() });
                 }
+                // Handled above, before role dispatch.
+                (_, ContentBlock::Task { .. } | ContentBlock::NoticeStart { .. }) => {}
                 // Non-text user/system content (e.g. tools) is not expected
                 // on those roles — skip rather than invent a segment.
                 (Role::User | Role::System, _) => {}
@@ -652,8 +787,16 @@ pub fn build_transcript_segments(session: &ChatSession) -> Vec<TranscriptSeg> {
         }
     }
 
-    // Live stream buffers: append to or open Thinking / Answer segments.
-    if session.is_streaming {
+    segs.append(&mut deferred_tasks);
+
+    // Live stream buffers: notice text streams into its open notice, even
+    // when the user has sent during the agent turn; otherwise they append to
+    // or open Thinking / Answer segments.
+    if let Some(idx) = notice.filter(|_| session.notice_open()) {
+        if let TranscriptSeg::Notice { lines, .. } = &mut segs[idx] {
+            lines.extend(text_lines(&session.pending_text));
+        }
+    } else if session.is_streaming {
         if !session.pending_reasoning.is_empty() {
             activity_index.clear();
             append_thinking(&mut segs, &session.pending_reasoning, true);
@@ -706,6 +849,21 @@ pub fn build_transcript_segments(session: &ChatSession) -> Vec<TranscriptSeg> {
     }
 
     segs
+}
+
+/// Fold one committed notice block into its Notice: prose and tool calls,
+/// as one light body.
+fn append_notice_content(seg: &mut TranscriptSeg, cb: &ContentBlock) {
+    let TranscriptSeg::Notice { lines, .. } = seg else {
+        return;
+    };
+    match cb {
+        ContentBlock::Text(t) => lines.extend(text_lines(t)),
+        ContentBlock::ToolUse { name, input, .. } if !is_host_choice_tool_name(name) => {
+            lines.push(format!("· {}", format_tool_summary(name, input)));
+        }
+        _ => {}
+    }
 }
 
 fn text_lines(t: &str) -> Vec<String> {
@@ -772,10 +930,12 @@ pub struct CollapseState {
 }
 
 /// First-sight default: live Thinking/Activity expanded; settled collapsed.
-/// Non-collapsible kinds (Answer, User, System) are never collapsed.
+/// Task (one line until opened to its summary) and Notice always start
+/// collapsed. Non-collapsible kinds (Answer, User, System) are never collapsed.
 fn first_sight_collapsed(seg: &TranscriptSeg) -> bool {
     match seg {
         TranscriptSeg::Thinking { live, .. } | TranscriptSeg::Activity { live, .. } => !live,
+        TranscriptSeg::Task { .. } | TranscriptSeg::Notice { .. } => true,
         TranscriptSeg::User { .. }
         | TranscriptSeg::System { .. }
         | TranscriptSeg::Answer { .. }
@@ -826,6 +986,10 @@ pub fn sync_collapse_states(states: &mut Vec<CollapseState>, segs: &[TranscriptS
                 if has_following_answer(segs, i) || !*live {
                     states[i].collapsed = true;
                 }
+            }
+            // Collapsed unless the user opened them.
+            TranscriptSeg::Task { .. } | TranscriptSeg::Notice { .. } => {
+                states[i].collapsed = true;
             }
             TranscriptSeg::User { .. }
             | TranscriptSeg::System { .. }
@@ -961,8 +1125,61 @@ pub fn blocks_from_segments(segs: &[TranscriptSeg]) -> Vec<Block> {
             TranscriptSeg::UserChoiceAnswer { text } => {
                 Block::new(BlockKind::UserChoiceAnswer, "Answer", text_lines(text))
             }
+            TranscriptSeg::Task { task } => Block::new(
+                BlockKind::Task,
+                task_line(task),
+                task.summary.as_deref().map(text_lines).unwrap_or_default(),
+            ),
+            TranscriptSeg::Notice {
+                task_title,
+                state,
+                lines,
+            } => Block::new(
+                BlockKind::Notice,
+                notice_label(task_title.as_deref(), *state),
+                lines.clone(),
+            ),
         })
         .collect()
+}
+
+/// One light line for a task: state glyph, title, state, and progress while
+/// it runs. Example: `"● Run build · running — compiling"`.
+pub fn task_line(task: &BackgroundTask) -> String {
+    let (glyph, state) = match task.state {
+        BackgroundTaskState::Running => ("●", "running"),
+        BackgroundTaskState::Completed => ("✓", "completed"),
+        BackgroundTaskState::Failed => ("✗", "failed"),
+        BackgroundTaskState::Cancelled => ("⊘", "cancelled"),
+        BackgroundTaskState::Interrupted => ("⊘", "interrupted"),
+    };
+    let title = if task.title.is_empty() {
+        "Background task"
+    } else {
+        task.title.as_str()
+    };
+    match (&task.progress, task.state) {
+        (Some(progress), BackgroundTaskState::Running) => {
+            format!("{glyph} {title} · {state} — {progress}")
+        }
+        _ => format!("{glyph} {title} · {state}"),
+    }
+}
+
+/// Notice header: the linked task, and whether it is still streaming or was
+/// cancelled. Example: `"Notice · Run build"`.
+pub fn notice_label(task_title: Option<&str>, state: NoticeState) -> String {
+    let mut label = String::from("Notice");
+    if let Some(title) = task_title {
+        label.push_str(" · ");
+        label.push_str(title);
+    }
+    match state {
+        NoticeState::Open => label.push_str(" ···"),
+        NoticeState::Cancelled => label.push_str(" · cancelled"),
+        NoticeState::Closed => {}
+    }
+    label
 }
 
 /// Quiet-row dump for an expanded Activity body (status + summary + indented
@@ -1558,9 +1775,12 @@ pub fn view<'a>(
     // `CONTENT_PAD`, so the dots land at the same x as message body text.
     if status.is_streaming {
         chat_col = chat_col.push(
-            container(streaming_indicator::view(status.esc_count))
-                .padding([theme::SPACING_SM, theme::SPACING_MD + theme::SPACING_SM])
-                .width(Length::Fill),
+            container(streaming_indicator::view(cancel_hint(
+                status.esc_count,
+                status.running.as_ref().map_or(0, |r| r.count),
+            )))
+            .padding([theme::SPACING_SM, theme::SPACING_MD + theme::SPACING_SM])
+            .width(Length::Fill),
         );
     }
 
@@ -1880,11 +2100,60 @@ pub fn view<'a>(
         .width(Length::Fill)
         .style(composer_style);
 
-    // Stable outer column (scroll → completion → divider → input) so showing
-    // or hiding in-scroll chrome never remounts the input and steals focus.
-    column![chat_area, completion_el, input_divider, input_row]
-        .height(Length::Fill)
-        .into()
+    // Running-tasks strip: always present (empty when nothing runs) so the
+    // outer tree stays stable. The cancel hint lives here when no turn
+    // streams; while one does, the streaming indicator carries it.
+    // Styled like the streaming indicator and the transcript's secondary
+    // headers (content font, muted ink) and set on the transcript surface.
+    let mut running_col = column![].spacing(0.0);
+    if let Some(running) = &status.running {
+        let label = row![
+            streaming_indicator::dot(theme::text_muted()),
+            text(running_indicator_label(running))
+                .size(theme::content_size())
+                .font(theme::content_font())
+                .color(theme::text_muted()),
+        ]
+        .spacing(theme::SPACING_SM)
+        .align_y(iced::Alignment::Center);
+        let mut strip = row![
+            button(label)
+                .on_press(Msg::RevealTask(running.task_id.clone()))
+                .padding(0.0)
+                .style(|_theme, _status| iced::widget::button::Style {
+                    background: None,
+                    ..Default::default()
+                }),
+            Space::new().width(Length::Fill),
+        ]
+        .align_y(iced::Alignment::Center);
+        if !status.is_streaming && status.cancel_available {
+            strip = strip.push(
+                text(cancel_hint(status.esc_count, running.count))
+                    .size(theme::font_sm())
+                    .color(theme::text_muted()),
+            );
+        }
+        running_col = running_col.push(
+            container(strip)
+                .padding([theme::SPACING_SM, theme::SPACING_MD + theme::SPACING_SM])
+                .width(Length::Fill)
+                .style(theme::chat_area),
+        );
+    }
+    let running_el: Element<'a, Msg> = container(running_col).width(Length::Fill).into();
+
+    // Stable outer column (scroll → running → completion → divider → input) so
+    // showing or hiding chrome never remounts the input and steals focus.
+    column![
+        chat_area,
+        running_el,
+        completion_el,
+        input_divider,
+        input_row
+    ]
+    .height(Length::Fill)
+    .into()
 }
 
 /// Measure the chat scrollable's viewport and content heights via a widget
@@ -1953,7 +2222,12 @@ fn view_block<'a>(
         BlockKind::Reasoning => {
             view_thinking_block(idx, block, editor, collapsed, hl_ranges, hl_current)
         }
-        BlockKind::Activity | BlockKind::ToolUse | BlockKind::ToolResult => {
+        // Task opens to its summary; Notice opens to the agent's own turn.
+        BlockKind::Activity
+        | BlockKind::ToolUse
+        | BlockKind::ToolResult
+        | BlockKind::Task
+        | BlockKind::Notice => {
             view_activity_block(idx, block, editor, collapsed, hl_ranges, hl_current)
         }
         BlockKind::User | BlockKind::Assistant | BlockKind::System => {
@@ -2121,7 +2395,8 @@ fn view_thinking_block<'a>(
         .into()
 }
 
-/// Activity group: flat secondary header with quiet tool rows (no card chrome).
+/// Activity group (and Task / Notice): flat secondary header with a quiet
+/// body (no card chrome).
 fn view_activity_block<'a>(
     idx: usize,
     block: &'a Block,
@@ -2976,6 +3251,7 @@ mod tests {
             content: blocks,
             timestamp: String::new(),
             is_priming: false,
+            notice: false,
         });
         s
     }
@@ -3610,6 +3886,7 @@ mod tests {
             content: vec![ContentBlock::Reasoning("still thinking".into())],
             timestamp: String::new(),
             is_priming: false,
+            notice: false,
         });
         let segs_committed = build_transcript_segments(&session);
         assert_eq!(segs_committed.len(), 1);
@@ -3644,6 +3921,229 @@ mod tests {
         assert!(!states[0].user_set);
     }
 
+    fn task_update(
+        id: &str,
+        state: duckchat::event::TaskState,
+        title: &str,
+        progress: Option<&str>,
+        summary: Option<&str>,
+    ) -> duckchat::event::TaskUpdate {
+        duckchat::event::TaskUpdate {
+            id: id.into(),
+            parent_tool_id: None,
+            title: title.into(),
+            state,
+            progress: progress.map(str::to_string),
+            summary: summary.map(str::to_string),
+        }
+    }
+
+    /// @spec chat/transcript Segment construction: A task anchor yields a Task segment showing the task's current state
+    #[test]
+    fn a_task_anchor_yields_a_task_segment_showing_the_tasks_current_state() {
+        use duckchat::event::TaskState;
+        // GIVEN a session with a task anchor whose task entry is running.
+        let mut session = assistant_blocks(vec![tool_use("call-1", "Bash", "{}")]);
+        session.upsert_task(&task_update(
+            "t1",
+            TaskState::Running,
+            "Run build",
+            Some("compiling"),
+            None,
+        ));
+        session.push_assistant(ContentBlock::Text("Started it.".into()));
+
+        // WHEN the transcript segments are built.
+        let before = build_transcript_segments(&session);
+
+        // THEN the anchor yields a Task segment at the anchor's position.
+        let pos = |segs: &[TranscriptSeg]| {
+            segs.iter()
+                .position(|s| matches!(s, TranscriptSeg::Task { .. }))
+                .expect("Task segment")
+        };
+        assert_eq!(pos(&before), 1);
+        assert!(matches!(before[0], TranscriptSeg::Activity { .. }));
+        assert!(matches!(before[2], TranscriptSeg::Answer { .. }));
+        let line = |segs: &[TranscriptSeg]| match &segs[pos(segs)] {
+            TranscriptSeg::Task { task } => task_line(task),
+            _ => unreachable!(),
+        };
+        assert_eq!(line(&before), "● Run build · running — compiling");
+
+        // WHEN the task entry changes and they are built again.
+        session.upsert_task(&task_update(
+            "t1",
+            TaskState::Completed,
+            "",
+            None,
+            Some("Build passed"),
+        ));
+        let after = build_transcript_segments(&session);
+
+        // THEN the rebuilt Task segment shows the entry's new state, progress,
+        // and summary AND it stays at the same position.
+        assert_eq!(pos(&after), 1);
+        assert_eq!(line(&after), "✓ Run build · completed");
+        match &after[1] {
+            TranscriptSeg::Task { task } => {
+                assert_eq!(task.progress.as_deref(), Some("compiling"));
+                assert_eq!(task.summary.as_deref(), Some("Build passed"));
+            }
+            _ => unreachable!(),
+        }
+        let blocks = blocks_from_segments(&after);
+        assert_eq!(blocks[1].kind, BlockKind::Task);
+        assert_eq!(blocks[1].lines, ["Build passed"]);
+    }
+
+    /// @spec chat/transcript Segment construction: Notice content yields one Notice segment, never an Answer
+    #[test]
+    fn notice_content_yields_one_notice_segment_never_an_answer() {
+        use crate::chat_store::NoticeState;
+        use duckchat::event::TaskState;
+        // GIVEN a session holding a notice with text and tool content,
+        // followed by a user turn with an answer.
+        let mut session = ChatSession::new("test".into());
+        session.upsert_task(&task_update(
+            "t1",
+            TaskState::Completed,
+            "Survey",
+            None,
+            None,
+        ));
+        session.open_notice();
+        session.push_assistant(ContentBlock::Text("The survey found two issues.".into()));
+        session.push_assistant(tool_use("call-2", "Read", r#"{"file_path":"src/lib.rs"}"#));
+        session.push_assistant(ContentBlock::Text("Fixed the first.".into()));
+        session.end_notice(NoticeState::Closed);
+        session.messages.push(crate::chat_store::ChatMessage {
+            role: Role::User,
+            content: vec![ContentBlock::Text("and the second?".into())],
+            timestamp: String::new(),
+            is_priming: false,
+            notice: false,
+        });
+        session.push_assistant(ContentBlock::Text("Fixed too.".into()));
+
+        // WHEN the transcript segments are built.
+        let segs = build_transcript_segments(&session);
+
+        // THEN the notice content forms a single Notice segment carrying the
+        // notice's task link.
+        let notices: Vec<_> = segs
+            .iter()
+            .filter_map(|s| match s {
+                TranscriptSeg::Notice {
+                    task_title, lines, ..
+                } => Some((task_title.clone(), lines.clone())),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(notices.len(), 1);
+        let (task_title, lines) = &notices[0];
+        assert_eq!(task_title.as_deref(), Some("Survey"));
+        assert_eq!(lines[0], "The survey found two issues.");
+        assert!(lines[1].starts_with("· Read"), "{lines:?}");
+        assert_eq!(lines[2], "Fixed the first.");
+
+        // AND no Answer segment is built from the notice content.
+        let answers: Vec<_> = segs
+            .iter()
+            .filter_map(|s| match s {
+                TranscriptSeg::Answer { lines, .. } => Some(lines.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(answers, [vec!["Fixed too.".to_string()]]);
+        assert!(
+            !segs
+                .iter()
+                .any(|s| matches!(s, TranscriptSeg::Activity { .. }))
+        );
+
+        // AND the following user turn yields its own segments.
+        assert!(matches!(segs[0], TranscriptSeg::Task { .. }));
+        assert!(matches!(segs[1], TranscriptSeg::Notice { .. }));
+        assert!(matches!(segs[2], TranscriptSeg::User { .. }));
+        assert!(matches!(segs[3], TranscriptSeg::Answer { .. }));
+        assert_eq!(segs.len(), 4);
+    }
+
+    /// @spec chat/transcript Collapse defaults: A Notice segment starts collapsed
+    #[test]
+    fn a_notice_segment_starts_collapsed() {
+        use crate::chat_store::NoticeState;
+        let notice_state = |session: &ChatSession| {
+            let segs = build_transcript_segments(session);
+            let idx = segs
+                .iter()
+                .position(|s| matches!(s, TranscriptSeg::Notice { .. }))
+                .expect("Notice segment");
+            let mut states = Vec::new();
+            sync_collapse_states(&mut states, &segs);
+            states[idx]
+        };
+
+        // GIVEN a live Notice segment.
+        let mut session = ChatSession::new("test".into());
+        session.open_notice();
+        session.pending_text = "Reacting to the task".into();
+        // WHEN presented without a user toggle THEN it is collapsed.
+        let live = notice_state(&session);
+        assert!(live.collapsed && !live.user_set);
+
+        // GIVEN the same Notice from a reloaded session.
+        session.pending_text.clear();
+        session.push_assistant(ContentBlock::Text("Reacting to the task".into()));
+        session.end_notice(NoticeState::Closed);
+        let reloaded = crate::chat_store::ChatSession {
+            messages: session.messages.clone(),
+            ..ChatSession::new("test".into())
+        };
+        // WHEN presented without a user toggle THEN it is collapsed.
+        assert!(notice_state(&reloaded).collapsed);
+    }
+
+    /// @spec chat/background-tasks Running indicator: The indicator follows running tasks and leads to their anchor
+    #[test]
+    fn the_indicator_follows_running_tasks_and_leads_to_their_anchor() {
+        use duckchat::event::TaskState;
+        // GIVEN a session with no running task.
+        let mut session = assistant_blocks(vec![tool_use("call-1", "Bash", "{}")]);
+        assert_eq!(running_indicator(&session), None);
+
+        // WHEN a task starts running.
+        session.upsert_task(&task_update(
+            "t1",
+            TaskState::Running,
+            "Run build",
+            Some("compiling"),
+            None,
+        ));
+        session.push_assistant(ContentBlock::Text("Building in the background.".into()));
+
+        // THEN the indicator appears while the task runs.
+        let indicator = running_indicator(&session).expect("indicator while running");
+        assert_eq!(
+            running_indicator_label(&indicator),
+            "1 task running · Run build — compiling"
+        );
+        assert_eq!(cancel_hint(0, indicator.count), "esc esc stops 1 task");
+
+        // WHEN the indicator is activated: it reveals that task.
+        assert_eq!(indicator.task_id, "t1");
+        // AND activating it scrolls the transcript to that task's anchor.
+        let anchor = task_anchor_block(&session, &indicator.task_id).expect("anchor block");
+        let blocks = blocks_from_segments(&build_transcript_segments(&session));
+        assert_eq!(blocks[anchor].kind, BlockKind::Task);
+        assert!(blocks[anchor].label.contains("Run build"));
+
+        // WHEN the task then finishes THEN the indicator is gone.
+        session.upsert_task(&task_update("t1", TaskState::Completed, "", None, None));
+        assert_eq!(running_indicator(&session), None);
+    }
+
     /// @spec chat/transcript Collapse defaults: User-expanded Thinking is not auto-collapsed
     #[test]
     fn user_expanded_thinking_is_not_auto_collapsed() {
@@ -3671,6 +4171,7 @@ mod tests {
             content: vec![ContentBlock::Reasoning("draft thought".into())],
             timestamp: String::new(),
             is_priming: false,
+            notice: false,
         });
         session.pending_text = "answer body".into();
         let segs = build_transcript_segments(&session);
@@ -3768,6 +4269,7 @@ mod tests {
             ],
             timestamp: String::new(),
             is_priming: false,
+            notice: false,
         });
         let segs_tools = build_transcript_segments(&session);
         sync_collapse_states(&mut states, &segs_tools);
