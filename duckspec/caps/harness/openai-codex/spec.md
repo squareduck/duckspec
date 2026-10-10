@@ -60,7 +60,7 @@ session-not-found so the host can drop the id and retry.
 - **AND** it surfaces a Codex thread id
 
 > test: code
-> - crates/duckchat-codex-acp/src/agent.rs:733
+> - crates/duckchat-codex-acp/src/agent.rs:901
 
 ### Scenario: A turn with a prior session id resumes that id
 
@@ -69,7 +69,7 @@ session-not-found so the host can drop the id and retry.
 - **THEN** it opens the session by resuming that same id
 
 > test: code
-> - crates/duckchat-codex-acp/src/agent.rs:753
+> - crates/duckchat-codex-acp/src/agent.rs:921
 
 ### Scenario: A failed load of a missing session surfaces session-not-found
 
@@ -78,16 +78,12 @@ session-not-found so the host can drop the id and retry.
 - **THEN** the outcome is session-not-found rather than a successful resume
 
 > test: code
-> - crates/duckchat-codex-acp/src/agent.rs:777
+> - crates/duckchat-codex-acp/src/agent.rs:945
 
 ## Requirement: App-server process heat
 
-When the Codex main path is process-hot, a subsequent main turn SHALL reuse the app-server
-process rather than spawning a new one for that turn. Cancelling an in-flight Codex turn
-SHALL end that heat; a later turn SHALL be allowed to start the app-server again and, when
-a prior session id is supplied, resume that id.
-
-> test: code
+Main turns reuse a hot app-server, and a cancel ends that heat; a later turn may start it
+again and resume the thread id.
 
 ### Scenario: A second main turn reuses the app-server process when hot
 
@@ -101,7 +97,7 @@ a prior session id is supplied, resume that id.
   session id
 
 > test: code
-> - crates/duckchat-codex-acp/src/agent.rs:873
+> - crates/duckchat-codex-acp/src/agent.rs:1041
 
 ### Scenario: After cancel, a later turn may spawn again and resume a prior session id
 
@@ -112,7 +108,7 @@ a prior session id is supplied, resume that id.
 - **AND** it opens the session by resuming that id
 
 > test: code
-> - crates/duckchat-codex-acp/src/agent.rs:895
+> - crates/duckchat-codex-acp/src/agent.rs:1063
 
 ## Requirement: Profile-compatible event emission
 
@@ -407,7 +403,7 @@ a typed error rather than panicking.
 - **AND** the turn fails with a typed error rather than panicking
 
 > test: code
-> - crates/duckchat-codex-acp/src/agent.rs:703
+> - crates/duckchat-codex-acp/src/agent.rs:871
 > - crates/duckchat/src/openai_codex.rs:435
 
 ## Requirement: Stage skill discovery
@@ -454,7 +450,7 @@ of Duckboard's OS user, without inheriting or falling back to another access bou
 - **THEN** each turn receives the explicit full-local-access policy
 
 > test: code
-> - crates/duckchat-codex-acp/src/agent.rs:797
+> - crates/duckchat-codex-acp/src/agent.rs:965
 
 ### Scenario: A resumed session reapplies full local access after restart
 
@@ -463,7 +459,7 @@ of Duckboard's OS user, without inheriting or falling back to another access bou
 - **THEN** the resumed turn receives the explicit full-local-access policy
 
 > test: code
-> - crates/duckchat-codex-acp/src/agent.rs:819
+> - crates/duckchat-codex-acp/src/agent.rs:987
 
 ### Scenario: A rejected full-access policy does not trigger a fallback
 
@@ -473,4 +469,57 @@ of Duckboard's OS user, without inheriting or falling back to another access bou
 - **AND** the agent does not retry with a missing, inherited, or sandboxed policy
 
 > test: code
-> - crates/duckchat-codex-acp/src/agent.rs:852
+> - crates/duckchat-codex-acp/src/agent.rs:1020
+
+## Requirement: Cancel
+
+The agent hears a cancel while a turn is still streaming and stops Codex interrupt-first,
+signals after, always within the agent stop budget.
+
+> test: code
+
+### Scenario: A cancel notification during a turn interrupts Codex and answers cancelled
+
+- **GIVEN** a streaming Codex turn
+
+- **WHEN** the parent sends a `session/cancel` notification
+
+- **THEN** the agent sends `turn/interrupt` for that turn without waiting for the turn to
+  finish on its own
+
+- **AND** the prompt is answered with stopReason `cancelled`
+
+- **AND** no app-server process is left running
+
+> test: code
+> - crates/duckchat-codex-acp/src/agent.rs:1105
+
+### Scenario: A cancel during a structured question ends the questionnaire and the turn
+
+- **GIVEN** a Codex turn with a user-input request waiting on the parent
+- **WHEN** the parent sends a `session/cancel` notification
+- **THEN** the questionnaire completes as cancelled
+- **AND** the prompt is answered with stopReason `cancelled`
+
+> test: code
+> - crates/duckchat-codex-acp/src/agent.rs:1161
+
+### Scenario: An app-server that ignores the interrupt is stopped by signals
+
+- **GIVEN** a streaming Codex turn whose app-server never completes an interrupted turn
+- **WHEN** the parent sends a `session/cancel` notification
+- **THEN** the prompt is answered with stopReason `cancelled` within the agent stop budget
+- **AND** the app-server process is no longer running
+
+> test: code
+> - crates/duckchat-codex-acp/src/agent.rs:1186
+
+### Scenario: The parent closing stdin mid-turn stops Codex
+
+- **GIVEN** a streaming Codex turn
+- **WHEN** the parent closes the agent's stdin
+- **THEN** the app-server process is no longer running
+- **AND** the agent exits
+
+> test: code
+> - crates/duckchat-codex-acp/src/agent.rs:1217

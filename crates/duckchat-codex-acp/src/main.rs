@@ -17,6 +17,7 @@ use std::process::ExitCode;
 use agent::{Agent, AgentError};
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, BufReader, stdin};
+use tokio::sync::mpsc;
 use tracing::warn;
 
 #[tokio::main]
@@ -35,17 +36,21 @@ async fn main() -> ExitCode {
 }
 
 async fn run() -> anyhow::Result<()> {
-    let mut reader = BufReader::new(stdin());
+    let mut parent = spawn_stdin_lines();
     let mut agent = Agent::new();
-    let mut line = String::new();
 
     loop {
-        line.clear();
-        let n = reader.read_line(&mut line).await?;
-        if n == 0 {
-            agent.cancel(None).await;
-            break;
-        }
+        // Lines deferred during a turn go first, in the order they arrived.
+        let line = match agent.next_deferred() {
+            Some(line) => line,
+            None => match parent.recv().await {
+                Some(line) => line,
+                None => {
+                    agent.cancel(None).await;
+                    break;
+                }
+            },
+        };
 
         let msg: Value = match serde_json::from_str(line.trim_end()) {
             Ok(v) => v,
@@ -55,8 +60,11 @@ async fn run() -> anyhow::Result<()> {
             }
         };
 
-        // Notifications (method, no id) — ignore in this profile.
+        // Of the notifications (method, no id), only cancel means anything here.
         let Some(id) = msg.get("id").cloned() else {
+            if msg.get("method").and_then(Value::as_str) == Some("session/cancel") {
+                agent.cancel(None).await;
+            }
             continue;
         };
 
@@ -78,7 +86,8 @@ async fn run() -> anyhow::Result<()> {
             "session/prompt" => {
                 // Stream profile updates live; mid-prompt structured questions
                 // issue session/request_permission and read the parent answer
-                // from the same stdin. All ACP lines share one stdout path.
+                // (or a cancel) from the same stdin lines. All ACP lines share
+                // one stdout path.
                 let mut emit_err: Option<anyhow::Error> = None;
                 let mut on_update = |update: Value| {
                     if emit_err.is_some() {
@@ -93,7 +102,7 @@ async fn run() -> anyhow::Result<()> {
                         .map_err(|e| AgentError::Process(format!("write parent acp: {e}")))
                 };
                 match agent
-                    .run_prompt(&params, &mut on_update, &mut reader, &mut write_parent)
+                    .run_prompt(&params, &mut on_update, &mut parent, &mut write_parent)
                     .await
                 {
                     Ok(result) => {
@@ -123,6 +132,21 @@ async fn run() -> anyhow::Result<()> {
     }
 
     Ok(())
+}
+
+/// Read stdin on its own task so the agent can wait on parent lines and
+/// app-server events at once. The channel closes when stdin does.
+fn spawn_stdin_lines() -> mpsc::UnboundedReceiver<String> {
+    let (tx, rx) = mpsc::unbounded_channel();
+    tokio::spawn(async move {
+        let mut lines = BufReader::new(stdin()).lines();
+        while let Ok(Some(line)) = lines.next_line().await {
+            if tx.send(line).is_err() {
+                break;
+            }
+        }
+    });
+    rx
 }
 
 fn write_result(id: Value, result: Value) -> anyhow::Result<()> {

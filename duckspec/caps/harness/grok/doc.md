@@ -29,8 +29,10 @@ process stays up               (until cancel or handle shutdown)
 ```
 
 The session id grok assigns is harness-bound: it cannot be resumed by another backend.
-Cancel kills the main agent child; the next turn may spawn again and still resume that id
-when supplied.
+Cancel first asks grok to stop with `session/cancel`, then ends the agent child's whole
+process group. That includes any login-shell wrapper and the real `grok` process beneath
+it, whether or not grok honours the polite cancel. The next turn may spawn again and still
+resume that id when supplied.
 
 Tool execution is auto-approved for the turn. Structured questions use the xAI extension
 `x.ai/ask_user_question` and surface through the shared client's main-path user-choice

@@ -5,6 +5,7 @@ use std::io::Write;
 use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
 
 use duckchat::acp::{AcpTurn, AgentLaunch};
 use duckchat::cancel::CancelToken;
@@ -166,7 +167,7 @@ async fn shared_client_completes_turn_against_agent() {
         "expected profile-mapped assistant text containing prompt, got {texts:?}"
     );
 
-    turn.cancel().await;
+    turn.end(Duration::from_secs(3)).await;
 }
 
 #[tokio::test]
@@ -218,5 +219,5 @@ async fn missing_session_resume_fails_on_first_prompt() {
             || matches!(err, duckchat::Error::Protocol(ref s) if s.contains("session") || s.contains("not found") || s.contains("Path not found") || s.contains("FS_NOT_FOUND")),
         "got {err:?}"
     );
-    turn.cancel().await;
+    turn.end(Duration::from_secs(3)).await;
 }

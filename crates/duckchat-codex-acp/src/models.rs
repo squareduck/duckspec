@@ -84,7 +84,7 @@ pub(crate) async fn discover_live_models(
     let mut server = AppServer::connect(factory).await?;
     let result = server.model_list().await;
     // Always tear down the discovery process — do not leave heat for sessions.
-    server.kill().await;
+    server.stop().await;
     let result = result?;
     parse_model_list(&result)
 }

@@ -1,9 +1,11 @@
 //! Shared process-hot main and oneshot ACP runtimes.
 //!
 //! Each runtime holds an optional long-lived [`AcpTurn`] child. `ensure_hot`
-//! spawns + `initialize` once; subsequent work reuses the process. Cancel kills
-//! the main child and clears heat. Oneshot rotates to a fresh ACP session after
-//! each successful prompt (N=1) while keeping the process when possible.
+//! spawns + `initialize` once; subsequent work reuses the process. Every
+//! teardown goes through [`AcpTurn::end`]; a dropped child (self-exit, dead
+//! process) is swept by `AcpTurn`'s `Drop`. Oneshot rotates to a fresh ACP
+//! session after each successful prompt (N=1) while keeping the process when
+//! possible.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -21,7 +23,7 @@ use crate::runtime::{MainRuntime, OneshotKind, OneshotRuntime};
 
 use super::event::map_update;
 use super::launch::AgentLaunch;
-use super::turn::{AcpModel, AcpTurn};
+use super::turn::{AcpModel, AcpTurn, CANCEL_GRACE};
 
 /// Opens a fresh ACP transport (spawn + stdio). Production uses the real
 /// launch; tests inject a scripted peer factory so process reuse is observable
@@ -72,7 +74,7 @@ impl AcpMainRuntime {
 
     async fn drop_child(&mut self) {
         if let Some(mut turn) = self.turn.take() {
-            turn.cancel().await;
+            turn.end(CANCEL_GRACE).await;
         }
         self.models.clear();
     }
@@ -210,7 +212,8 @@ impl MainRuntime for AcpMainRuntime {
                 }
             },
             Err(Error::Cancelled) => {
-                // Cancel already killed the child inside the prompt loop.
+                // The prompt loop already asked the agent to stop and ended
+                // the child, so the worker's completion follows teardown.
                 self.turn = None;
                 self.models.clear();
                 Err(Error::Cancelled)
@@ -287,7 +290,7 @@ impl AcpOneshotRuntime {
 
     async fn drop_child(&mut self) {
         if let Some(mut turn) = self.turn.take() {
-            turn.cancel().await;
+            turn.end(CANCEL_GRACE).await;
         }
         self.session_id = None;
         self.models.clear();
@@ -400,7 +403,7 @@ impl OneshotRuntime for AcpOneshotRuntime {
 
         // Cancel token is cooperative while prompt is polling; if the future is
         // abandoned (worker oneshot budget), the worker calls `shutdown` →
-        // `drop_child` which kills ACP heat so the next `ensure_hot` can proceed.
+        // `drop_child` which ends ACP heat so the next `ensure_hot` can proceed.
         let cancel = CancelToken::new();
         let mut raw = String::new();
         let result = {
@@ -1236,7 +1239,7 @@ mod tests {
         assert_eq!(out.session_id, "prior-sess-id");
         assert!(
             spawns.load(Ordering::SeqCst) >= 2,
-            "cancel kills heat; next turn spawns again"
+            "cancel ends heat; next turn spawns again"
         );
 
         while rx.try_recv().is_ok() {}
@@ -1420,5 +1423,256 @@ mod tests {
         let grok = vec![acp_model("grok-4.5"), acp_model("grok-composer-2.5-fast")];
         let selected = pick_oneshot_model(None, &grok);
         assert_eq!(selected.as_deref(), Some("grok-composer-2.5-fast"));
+    }
+
+    #[cfg(unix)]
+    /// A real `sh` agent that records its own pid in `agent.pid`, starts a
+    /// long-lived `sleep` descendant (pid in the returned file), answers
+    /// `initialize`, then runs `after_init`.
+    fn descendant_agent(dir: &Path, after_init: &str) -> (AgentLaunch, PathBuf) {
+        let pid = dir.join("descendant.pid");
+        let script = format!(
+            "echo $$ > '{}'\nsleep 300 </dev/null >/dev/null 2>&1 &\necho $! > '{}'\nread line\n\
+             echo '{{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{{\"protocolVersion\":1}}}}'\n{after_init}\n",
+            dir.join("agent.pid").display(),
+            pid.display()
+        );
+        let launch = AgentLaunch::new(move || {
+            let mut cmd = tokio::process::Command::new("/bin/sh");
+            cmd.arg("-c").arg(&script);
+            cmd
+        });
+        (launch, pid)
+    }
+
+    #[cfg(unix)]
+    async fn read_pid(pid_file: &Path) -> i32 {
+        for _ in 0..200 {
+            if let Ok(text) = std::fs::read_to_string(pid_file)
+                && let Ok(pid) = text.trim().parse()
+            {
+                return pid;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("pid never written: {}", pid_file.display());
+    }
+
+    #[cfg(unix)]
+    /// True once `pid` no longer exists (reaped, not merely a zombie).
+    async fn gone(pid: i32) -> bool {
+        for _ in 0..300 {
+            // SAFETY: signal 0 only probes for existence.
+            if unsafe { libc::kill(pid, 0) } != 0 {
+                return true;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        false
+    }
+
+    /// @spec harness/acp-client Child teardown: Ending a child leaves none of its descendants running
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn ending_a_child_leaves_no_descendants() {
+        let dir = tempfile::tempdir().unwrap();
+        // The agent exits on stdin EOF but leaves its descendant behind.
+        let (launch, pid_file) = descendant_agent(dir.path(), "while read line; do :; done");
+        let mut rt = AcpMainRuntime::new(launch, dir.path());
+        rt.ensure_hot().await.expect("hot");
+        let pid = read_pid(&pid_file).await;
+
+        rt.shutdown().await;
+
+        assert!(gone(pid).await, "descendant survived teardown");
+    }
+
+    /// @spec harness/acp-client Child teardown: A child that exits on its own does not leave descendants behind
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn self_exited_child_leaves_no_descendants() {
+        let dir = tempfile::tempdir().unwrap();
+        let (launch, pid_file) = descendant_agent(dir.path(), "exit 0");
+        let mut rt = AcpMainRuntime::new(launch, dir.path());
+        rt.ensure_hot().await.expect("hot");
+        let pid = read_pid(&pid_file).await;
+
+        let event = tokio::time::timeout(Duration::from_secs(2), rt.next_idle_event())
+            .await
+            .expect("idle event delivered");
+
+        assert!(matches!(event, Some(AgentEvent::ProcessEnded)), "{event:?}");
+        assert!(gone(pid).await, "descendant survived its parent's exit");
+    }
+
+    /// @spec harness/acp-client Child teardown: Dropping the client without teardown still ends the group
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn dropped_client_ends_the_group() {
+        let dir = tempfile::tempdir().unwrap();
+        // The agent ignores stdin EOF entirely.
+        let (launch, pid_file) = descendant_agent(dir.path(), "sleep 300");
+        let mut rt = AcpMainRuntime::new(launch, dir.path());
+        rt.ensure_hot().await.expect("hot");
+        let pid = read_pid(&pid_file).await;
+
+        drop(rt);
+
+        assert!(gone(pid).await, "descendant survived a dropped client");
+    }
+
+    /// Peer that holds its prompt open until `session/cancel` arrives, then
+    /// streams one more update and answers `cancelled`. Every message the
+    /// client sends is forwarded on `seen`.
+    async fn fake_acp_peer_polite_cancel(seen: mpsc::UnboundedSender<Value>) -> AcpTurn {
+        let (client, server) = duplex(16 * 1024);
+        let (server_read, mut server_write) = tokio::io::split(server);
+        let (client_read, client_write) = tokio::io::split(client);
+
+        tokio::spawn(async move {
+            let mut reader = BufReader::new(server_read);
+            let mut line = String::new();
+            let mut prompt_id = None;
+            loop {
+                line.clear();
+                match reader.read_line(&mut line).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => {}
+                }
+                let Ok(msg) = serde_json::from_str::<Value>(line.trim()) else {
+                    continue;
+                };
+                let _ = seen.send(msg.clone());
+                let id = msg.get("id").cloned().unwrap_or(Value::Null);
+                let reply = match msg.get("method").and_then(Value::as_str) {
+                    Some("initialize") => {
+                        json!({ "jsonrpc": "2.0", "id": id, "result": { "protocolVersion": 1 } })
+                    }
+                    Some("session/new") => {
+                        json!({ "jsonrpc": "2.0", "id": id, "result": { "sessionId": "polite-sess" } })
+                    }
+                    Some("session/prompt") => {
+                        prompt_id = Some(id);
+                        continue;
+                    }
+                    Some("session/cancel") => {
+                        let late = json!({
+                            "jsonrpc": "2.0",
+                            "method": "session/update",
+                            "params": { "update": {
+                                "sessionUpdate": "agent_message_chunk",
+                                "content": { "type": "text", "text": "late" }
+                            } }
+                        });
+                        let _ = write_line(&mut server_write, &late).await;
+                        json!({
+                            "jsonrpc": "2.0",
+                            "id": prompt_id.take().unwrap_or(Value::Null),
+                            "result": { "stopReason": "cancelled" }
+                        })
+                    }
+                    _ => continue,
+                };
+                if write_line(&mut server_write, &reply).await.is_err() {
+                    break;
+                }
+            }
+        });
+
+        AcpTurn::from_transport(
+            Box::pin(client_write),
+            Box::pin(BufReader::new(client_read)),
+        )
+    }
+
+    /// @spec harness/acp-client Turn cancel: A cancelled turn asks the agent to cancel and ends after its reply
+    #[tokio::test]
+    async fn a_cancelled_turn_asks_the_agent_and_ends_after_its_reply() {
+        let (seen_tx, mut seen) = mpsc::unbounded_channel();
+        let open: OpenChild = Arc::new(move || {
+            let seen_tx = seen_tx.clone();
+            Box::pin(async move { Ok(fake_acp_peer_polite_cancel(seen_tx).await) })
+        });
+        let mut rt = AcpMainRuntime::with_open(open, std::env::temp_dir());
+        let (tx, mut rx) = mpsc::channel(32);
+        let cancel = CancelToken::new();
+
+        let started = tokio::time::Instant::now();
+        let (result, ()) = tokio::join!(
+            rt.run_turn(
+                turn_req(None),
+                tx,
+                cancel.clone(),
+                crate::event::PendingUserChoices::shared(),
+            ),
+            async {
+                tokio::time::sleep(Duration::from_millis(80)).await;
+                cancel.cancel();
+            }
+        );
+
+        assert!(matches!(result, Err(Error::Cancelled)), "{result:?}");
+        assert!(started.elapsed() < CANCEL_GRACE, "waited out the grace");
+        let mut messages = Vec::new();
+        while let Ok(msg) = seen.try_recv() {
+            messages.push(msg);
+        }
+        let notice = messages
+            .iter()
+            .find(|m| m["method"] == "session/cancel")
+            .expect("session/cancel sent");
+        assert!(notice.get("id").is_none(), "cancel is a notification");
+        assert_eq!(notice["params"]["sessionId"], "polite-sess");
+        let mut late = false;
+        while let Ok(event) = rx.try_recv() {
+            late |= matches!(event, AgentEvent::ContentDelta { ref text } if text == "late");
+        }
+        assert!(late, "update sent before the reply was delivered");
+        assert!(rt.turn.is_none(), "main agent child was ended");
+    }
+
+    /// @spec harness/acp-client Turn cancel: An agent that ignores cancel is ended after the cancel grace
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_agent_that_ignores_cancel_is_ended_after_the_grace() {
+        let dir = tempfile::tempdir().unwrap();
+        // Opens a session, then takes the prompt and never reads again.
+        let (launch, pid_file) = descendant_agent(
+            dir.path(),
+            "read line\necho '{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"sessionId\":\"s\"}}'\n\
+             read line\nsleep 300",
+        );
+        let mut rt = AcpMainRuntime::new(launch, dir.path());
+        let (tx, _rx) = mpsc::channel(32);
+        let cancel = CancelToken::new();
+
+        let started = tokio::time::Instant::now();
+        let (result, ()) = tokio::join!(
+            rt.run_turn(
+                turn_req(None),
+                tx,
+                cancel.clone(),
+                crate::event::PendingUserChoices::shared(),
+            ),
+            async {
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                cancel.cancel();
+            }
+        );
+
+        assert!(matches!(result, Err(Error::Cancelled)), "{result:?}");
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed >= CANCEL_GRACE,
+            "ended before the grace: {elapsed:?}"
+        );
+        assert!(
+            elapsed < CANCEL_GRACE * 2,
+            "grace waited twice: {elapsed:?}"
+        );
+        let agent = read_pid(&dir.path().join("agent.pid")).await;
+        let descendant = read_pid(&pid_file).await;
+        assert!(gone(agent).await, "agent survived");
+        assert!(gone(descendant).await, "descendant survived");
     }
 }

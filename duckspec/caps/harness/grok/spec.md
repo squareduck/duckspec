@@ -142,7 +142,7 @@ SHALL NOT resume a prior oneshot conversation session.
 - **AND** it does not resume the prior oneshot session id
 
 > test: code
-> - crates/duckchat/src/acp/runtime.rs:1247
+> - crates/duckchat/src/acp/runtime.rs:1250
 
 ### Scenario: An oneshot call on a hot path reuses the process
 
@@ -151,7 +151,7 @@ SHALL NOT resume a prior oneshot conversation session.
 - **THEN** the harness does not spawn a new agent process for that call
 
 > test: code
-> - crates/duckchat/src/acp/runtime.rs:1279
+> - crates/duckchat/src/acp/runtime.rs:1282
 
 ## Requirement: Native Grok agent launch
 

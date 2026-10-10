@@ -215,8 +215,11 @@ impl Agent {
                 return;
             }
         };
-        // Notifications (method, no id) — ignore in this profile.
+        // Of the notifications (method, no id), only cancel means anything here.
         let Some(id) = msg.get("id").cloned() else {
+            if msg.get("method").and_then(Value::as_str) == Some("session/cancel") {
+                self.cancel(None).await;
+            }
             return;
         };
         let Some(method) = msg.get("method").and_then(Value::as_str) else {
@@ -346,11 +349,11 @@ impl Agent {
             None => false,
         };
         if drop_hot && let Some(old) = self.hot.take() {
-            // The kill ends Claude's background tasks; say so first.
+            // Stopping ends Claude's background tasks; say so first.
             for update in old.duplex.cancelled_task_updates() {
                 self.emit_update(update);
             }
-            old.duplex.kill().await;
+            old.duplex.stop().await;
             self.choices.clear();
         }
 
@@ -361,7 +364,7 @@ impl Agent {
         let hot = self.hot.as_mut().expect("hot after spawn");
         if let Err(e) = hot.duplex.write_user(content).await {
             if spawned && let Some(hot) = self.hot.take() {
-                hot.duplex.kill().await;
+                hot.duplex.stop().await;
             }
             return Err(e.into());
         }
@@ -540,7 +543,7 @@ impl Agent {
             if turn.spawned
                 && let Some(hot) = self.hot.take()
             {
-                hot.duplex.kill().await;
+                hot.duplex.stop().await;
             }
             self.respond(turn.rpc_id, Err(e.into()));
             return;
@@ -566,7 +569,7 @@ impl Agent {
             return;
         };
         let session_id = hot.duplex.session_id.clone();
-        hot.duplex.kill().await;
+        hot.duplex.stop().await;
         self.choices.clear();
         let unanswered = match std::mem::replace(&mut self.turn, Turn::Idle) {
             Turn::Idle => None,
@@ -598,15 +601,25 @@ impl Agent {
             .unwrap_or_else(|| id.to_string())
     }
 
-    /// Cancel tears down duplex heat and answers a pending prompt as
+    /// Cancel interrupts a running turn, reports Claude's running tasks as
+    /// cancelled, stops the process, and answers a pending prompt as
     /// cancelled. Session ids stay known so a later turn may re-spawn and
     /// resume.
     pub(crate) async fn cancel(&mut self, _session_id: Option<&str>) {
-        if let Some(hot) = self.hot.take() {
-            hot.duplex.kill().await;
+        let turn = std::mem::replace(&mut self.turn, Turn::Idle);
+        if let Some(mut hot) = self.hot.take() {
+            if !matches!(turn, Turn::Idle) {
+                hot.duplex
+                    .interrupt(&mut |update| self.emit_update(update))
+                    .await;
+            }
+            for update in hot.duplex.cancelled_task_updates() {
+                self.emit_update(update);
+            }
+            hot.duplex.stop().await;
         }
         self.choices.clear();
-        let unanswered = match std::mem::replace(&mut self.turn, Turn::Idle) {
+        let unanswered = match turn {
             Turn::Idle => None,
             Turn::Prompt(turn) => Some(turn.rpc_id),
             Turn::Agent(held) => held.map(|held| held.rpc_id),
@@ -729,8 +742,11 @@ mod tests {
 
     /// Scripted Claude peer for `python3 -c` (stdin is the duplex pipe).
     const SCRIPTED_CLAUDE_PY: &str = r#"
-import json, sys, os, select, time
+import json, sys, os, select, signal, time
 resume = os.environ.get("RESUME") or None
+if os.environ.get("PID_FILE"):
+    with open(os.environ["PID_FILE"], "w") as f:
+        f.write(str(os.getpid()))
 if resume == "":
     resume = None
 if resume == "missing-session-id":
@@ -769,7 +785,12 @@ for line in sys.stdin:
         for b in content:
             if b.get("type") == "text":
                 text += b.get("text") or ""
-    if text.startswith("TASK:"):
+    if text.startswith("STUCK:"):
+        # Ignore interrupts, SIGTERM, and stdin closing.
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)
+        while True:
+            time.sleep(1)
+    if text.startswith("TASK:") or text.startswith("HANG:"):
         print(json.dumps({
             "type": "system",
             "subtype": "task_started",
@@ -799,6 +820,16 @@ for line in sys.stdin:
                 }]
             }
         }), flush=True)
+    if text.startswith("HANG:"):
+        # Hold the turn open until an interrupt, which ends it.
+        for raw in sys.stdin:
+            m = json.loads(raw)
+            if m.get("type") == "control_request" and m["request"]["subtype"] == "interrupt":
+                say("interrupted")
+                print(json.dumps({"type": "result", "subtype": "error_during_execution",
+                                  "is_error": False, "session_id": session_id}), flush=True)
+                break
+        continue
     print(json.dumps({
         "type": "stream_event",
         "event": {
@@ -874,6 +905,53 @@ for line in sys.stdin:
 
     fn scripted_factory() -> ClaudeSpawnFactory {
         Arc::new(scripted_command)
+    }
+
+    /// Scripted peer that writes its pid to `pid_file`.
+    fn pid_factory(pid_file: PathBuf) -> ClaudeSpawnFactory {
+        Arc::new(move |args: &ClaudeSpawnArgs| {
+            let mut cmd = scripted_command(args);
+            cmd.env("PID_FILE", &pid_file);
+            cmd
+        })
+    }
+
+    fn read_pid(pid_file: &std::path::Path) -> i32 {
+        std::fs::read_to_string(pid_file)
+            .expect("claude pid written")
+            .parse()
+            .unwrap()
+    }
+
+    /// True when `pid` no longer exists.
+    #[cfg(unix)]
+    fn gone(pid: i32) -> bool {
+        // SAFETY: signal 0 only probes for existence.
+        unsafe { libc::kill(pid, 0) != 0 }
+    }
+
+    /// Open a session and start a prompt with `text` without waiting for its
+    /// reply. Returns the prompt's JSON-RPC id.
+    async fn start_prompt_text(agent: &mut Agent, parent: &mut Parent, text: &str) -> u64 {
+        let sid = agent
+            .session_new(&json!({ "cwd": std::env::temp_dir().to_string_lossy() }))
+            .await
+            .unwrap()["sessionId"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let id = parent.request(
+            "session/prompt",
+            json!({ "sessionId": sid, "prompt": [{ "type": "text", "text": text }] }),
+        );
+        // Let the agent write the prompt to Claude.
+        assert!(agent.step(&mut parent.rx).await);
+        id
+    }
+
+    fn send_cancel_notification(parent: &Parent) {
+        let notice = json!({ "jsonrpc": "2.0", "method": "session/cancel", "params": { "sessionId": "any" } });
+        parent.tx.send(notice.to_string()).unwrap();
     }
 
     /// One production `claude` argv plus the spawn args the agent handed over.
@@ -1847,5 +1925,84 @@ for line in sys.stdin:
         }
         main.cancel(None).await;
         oneshot.cancel(None).await;
+    }
+
+    /// @spec harness/claude Cancel: A cancel notification during a prompt interrupts Claude and answers cancelled
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_cancel_notification_interrupts_claude_and_answers_cancelled() {
+        let dir = tempfile::tempdir().unwrap();
+        let pid_file = dir.path().join("claude.pid");
+        let (mut agent, mut parent) = agent_with(pid_factory(pid_file.clone()));
+        let id = start_prompt_text(&mut agent, &mut parent, "HANG:go").await;
+        parent
+            .until_update(&mut agent, |u| u["state"] == "running")
+            .await;
+
+        send_cancel_notification(&parent);
+        let (seen, reply) = parent
+            .until(&mut agent, |m| m["id"] == id && m.get("method").is_none())
+            .await;
+
+        assert_eq!(reply["result"]["stopReason"], "cancelled");
+        let updates: Vec<&Value> = seen.iter().map(|m| &m["params"]["update"]).collect();
+        assert!(
+            updates
+                .iter()
+                .any(|u| u["content"]["text"] == "interrupted"),
+            "claude received the interrupt: {updates:?}"
+        );
+        assert!(
+            updates
+                .iter()
+                .any(|u| u["state"] == "cancelled" && u["taskId"] == "t1"),
+            "running task reported cancelled before the reply: {updates:?}"
+        );
+        assert!(gone(read_pid(&pid_file)), "claude still running");
+        assert!(!agent.has_hot_claude());
+    }
+
+    /// @spec harness/claude Cancel: Claude that ignores the interrupt is stopped by signals
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn claude_that_ignores_the_interrupt_is_stopped_by_signals() {
+        let dir = tempfile::tempdir().unwrap();
+        let pid_file = dir.path().join("claude.pid");
+        let (mut agent, mut parent) = agent_with(pid_factory(pid_file.clone()));
+        let id = start_prompt_text(&mut agent, &mut parent, "STUCK:go").await;
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+
+        let started = tokio::time::Instant::now();
+        send_cancel_notification(&parent);
+        let (_, reply) = parent
+            .until(&mut agent, |m| m["id"] == id && m.get("method").is_none())
+            .await;
+
+        assert_eq!(reply["result"]["stopReason"], "cancelled");
+        let budget = crate::claude::duplex::INTERRUPT_WAIT + crate::claude::duplex::TERM_WAIT;
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < budget + std::time::Duration::from_millis(500),
+            "{elapsed:?}"
+        );
+        assert!(gone(read_pid(&pid_file)), "claude still running");
+    }
+
+    /// @spec harness/claude Cancel: The parent closing stdin stops Claude
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn the_parent_closing_stdin_stops_claude() {
+        let dir = tempfile::tempdir().unwrap();
+        let pid_file = dir.path().join("claude.pid");
+        let (mut agent, mut parent) = agent_with(pid_factory(pid_file.clone()));
+        start_prompt_text(&mut agent, &mut parent, "HANG:go").await;
+
+        let Parent { tx, rx, .. } = parent;
+        drop(tx);
+        tokio::time::timeout(std::time::Duration::from_secs(5), agent.run(rx))
+            .await
+            .expect("agent exits");
+
+        assert!(gone(read_pid(&pid_file)), "claude still running");
     }
 }

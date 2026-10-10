@@ -83,7 +83,7 @@ impl GrokProvider {
                     Ok(init) => init.models.into_iter().map(to_model_info).collect(),
                     Err(_) => Vec::new(),
                 };
-                turn.cancel().await;
+                turn.end(std::time::Duration::ZERO).await;
                 models
             })
         })

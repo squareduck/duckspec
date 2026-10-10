@@ -29,7 +29,9 @@ pub trait MainRuntime: Send {
     async fn ensure_hot(&mut self) -> Result<(), Error>;
 
     /// Run one turn. Caller supplies resume id via `req.session_id`.
-    /// Streams into `events`. On cancel, kill the process and leave cold.
+    /// Streams into `events`. On cancel, ask the agent to stop, end the
+    /// process (and everything it started), and leave cold; return only once
+    /// that teardown is done.
     /// `pending_choices` parks mid-turn structured questions for the host.
     async fn run_turn(
         &mut self,

@@ -138,7 +138,7 @@ fn handshake_blocking(launch: AgentLaunch) -> ClaudeHandshake {
             Ok(init) => ClaudeHandshake::from_init(init),
             Err(_) => ClaudeHandshake::Failed,
         };
-        turn.cancel().await;
+        turn.end(std::time::Duration::ZERO).await;
         handshake
     })
 }

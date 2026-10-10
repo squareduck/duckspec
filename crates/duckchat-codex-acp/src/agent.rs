@@ -2,15 +2,19 @@
 //!
 //! `session/new` always opens a Codex thread immediately so the ACP session id
 //! is the real `thread.id`. One app-server child stays process-hot across main
-//! turns until cancel kills it.
+//! turns until cancel stops it. Parent lines keep arriving while a turn
+//! streams, so a `session/cancel` (or the parent closing stdin) interrupts the
+//! turn instead of waiting for it to finish.
 
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 use std::path::PathBuf;
 
 use serde_json::{Value, json};
+use tokio::sync::mpsc;
 
 use crate::codex::ask_user::{
-    decision_from_parent_result, decode_user_input, permission_request_params,
+    UserInputDecision, decision_from_parent_result, decode_user_input, merge_answers,
+    permission_request_params,
 };
 use crate::codex::{
     AppServer, AppServerError, CodexSpawnFactory, TurnStreamEvent, acp_prompt_to_turn_input,
@@ -64,6 +68,10 @@ impl From<AppServerError> for AgentError {
     }
 }
 
+/// Whole parent stdin lines, fed by the main loop's reader task. `None` from
+/// `recv` means the parent closed stdin.
+pub(crate) type ParentLines = mpsc::UnboundedReceiver<String>;
+
 /// Session table + optional process-hot app-server.
 pub(crate) struct Agent {
     /// Known ACP session handles (Codex thread ids).
@@ -72,8 +80,10 @@ pub(crate) struct Agent {
     hot: Option<AppServer>,
     /// Spawn factory for official (or scripted) `codex app-server`.
     factory: CodexSpawnFactory,
-    /// In-flight `(thread_id, turn_id)` for best-effort `turn/interrupt` on cancel.
+    /// In-flight `(thread_id, turn_id)` so cancel can interrupt it.
     in_flight: Option<(String, String)>,
+    /// Parent messages that arrived mid-turn, handled once the turn ends.
+    deferred: VecDeque<String>,
 }
 
 impl Agent {
@@ -87,7 +97,14 @@ impl Agent {
             hot: None,
             factory,
             in_flight: None,
+            deferred: VecDeque::new(),
         }
+    }
+
+    /// The oldest parent line deferred during a turn, to dispatch before
+    /// reading stdin again.
+    pub(crate) fn next_deferred(&mut self) -> Option<String> {
+        self.deferred.pop_front()
     }
 
     /// Test helper: factory that counts app-server spawns.
@@ -151,17 +168,17 @@ impl Agent {
 
     /// Run a prompt on an existing session id (thread id).
     ///
-    /// `parent_reader` / `write_acp` bridge mid-turn `item/tool/requestUserInput`
-    /// to parent `session/request_permission` (product options).
-    pub(crate) async fn run_prompt<R, W>(
+    /// `parent` / `write_acp` bridge mid-turn `item/tool/requestUserInput` to
+    /// parent `session/request_permission` (product options) and carry a
+    /// mid-turn `session/cancel`.
+    pub(crate) async fn run_prompt<W>(
         &mut self,
         params: &Value,
         on_update: &mut (dyn FnMut(Value) + Send),
-        parent_reader: &mut R,
+        parent: &mut ParentLines,
         write_acp: &mut W,
     ) -> Result<Value, AgentError>
     where
-        R: tokio::io::AsyncBufRead + Unpin + Send,
         W: FnMut(Value) -> Result<(), AgentError> + Send,
     {
         let session_id = params
@@ -201,7 +218,7 @@ impl Agent {
                 turn_input.blocks.clone(),
                 model.as_deref(),
                 on_update,
-                parent_reader,
+                parent,
                 write_acp,
             )
             .await;
@@ -209,17 +226,16 @@ impl Agent {
         result
     }
 
-    async fn run_turn_stream<R, W>(
+    async fn run_turn_stream<W>(
         &mut self,
         session_id: &str,
         input: Vec<Value>,
         model: Option<&str>,
         on_update: &mut (dyn FnMut(Value) + Send),
-        parent_reader: &mut R,
+        parent: &mut ParentLines,
         write_acp: &mut W,
     ) -> Result<Value, AgentError>
     where
-        R: tokio::io::AsyncBufRead + Unpin + Send,
         W: FnMut(Value) -> Result<(), AgentError> + Send,
     {
         let hot = self.hot.as_mut().expect("hot after ensure");
@@ -234,22 +250,36 @@ impl Agent {
         let mut next_parent_id = 10_000u64;
 
         let outcome = loop {
-            match hot.next_stream_event().await {
+            let event = tokio::select! {
+                event = hot.next_stream_event() => event,
+                line = parent.recv() => {
+                    match mid_turn_line(line, write_acp, &mut self.deferred) {
+                        MidTurn::Cancel => break Ok(None),
+                        MidTurn::Handled | MidTurn::Response(_) => continue,
+                    }
+                }
+            };
+            match event {
                 Ok(TurnStreamEvent::UserInput(need)) => {
                     let decision = service_parent_choice(
                         &need.params,
                         session_id,
-                        parent_reader,
+                        parent,
                         write_acp,
+                        &mut self.deferred,
                         &mut next_parent_id,
                     )
                     .await;
-                    let decision = match decision {
-                        Ok(d) => d,
+                    let (decision, cancelled) = match decision {
+                        Ok(Some(d)) => (d, false),
+                        Ok(None) => (UserInputDecision::Cancelled, true),
                         Err(e) => break Err(e),
                     };
                     if let Err(e) = hot.complete_user_input(&need.rpc_id, &decision).await {
                         break Err(e.into());
+                    }
+                    if cancelled {
+                        break Ok(None);
                     }
                 }
                 Ok(TurnStreamEvent::Notification(ev)) => {
@@ -262,28 +292,51 @@ impl Agent {
                             .and_then(Value::as_str)
                             .unwrap_or("");
                         if completed_id == turn_id || completed_id.is_empty() {
-                            break Ok(json!({ "stopReason": "end_turn" }));
+                            break Ok(Some(json!({ "stopReason": "end_turn" })));
                         }
                     }
                 }
                 Err(e) => break Err(e.into()),
             }
         };
-        self.in_flight = None;
-        outcome
+        match outcome {
+            Ok(Some(result)) => {
+                self.in_flight = None;
+                Ok(result)
+            }
+            Ok(None) => {
+                self.stop_hot(&mut |ev| {
+                    for update in map_notification(&ev, session_id) {
+                        on_update(update);
+                    }
+                })
+                .await;
+                Ok(json!({ "stopReason": "cancelled" }))
+            }
+            Err(e) => {
+                self.in_flight = None;
+                Err(e)
+            }
+        }
     }
 
-    /// Cancel: best-effort `turn/interrupt` when a turn is tracked, then kill
-    /// the app-server child (ends process-hot). Host mid-prompt cancel typically
-    /// kills this ACP process instead (shared client pattern).
+    /// Cancel outside a streaming turn (idle notification, parent EOF): stop
+    /// the app-server, interrupting a tracked turn first.
     pub(crate) async fn cancel(&mut self, _session_id: Option<&str>) {
+        self.stop_hot(&mut |_| {}).await;
+    }
+
+    /// End process heat: interrupt the in-flight turn (if any), then stop the
+    /// app-server.
+    async fn stop_hot(&mut self, on_notification: &mut (dyn FnMut(Value) + Send)) {
+        let in_flight = self.in_flight.take();
         if let Some(mut hot) = self.hot.take() {
-            if let Some((thread_id, turn_id)) = self.in_flight.take() {
-                let _ = hot.turn_interrupt(&thread_id, &turn_id).await;
+            if let Some((thread_id, turn_id)) = in_flight {
+                hot.interrupt_turn(&thread_id, &turn_id, on_notification)
+                    .await;
             }
-            hot.kill().await;
+            hot.stop().await;
         }
-        self.in_flight = None;
     }
 
     async fn ensure_hot(&mut self) -> Result<(), AgentError> {
@@ -293,7 +346,7 @@ impl Agent {
         };
         if dead {
             if let Some(old) = self.hot.take() {
-                old.kill().await;
+                old.stop().await;
             }
             self.in_flight = None;
             let server = AppServer::connect(&self.factory).await?;
@@ -322,26 +375,65 @@ fn model_from_params(params: &Value) -> Option<String> {
         .map(str::to_string)
 }
 
-/// Issue parent `session/request_permission` for each question and merge answers.
-///
-/// Any cancel aborts the whole questionnaire.
-async fn service_parent_choice<R, W>(
-    user_input_params: &Value,
-    session_id: &str,
-    parent_reader: &mut R,
+/// What a parent line seen mid-turn means for the turn.
+enum MidTurn {
+    /// `session/cancel`, or the parent closed stdin.
+    Cancel,
+    /// A response (`id`, no `method`) for the caller to match.
+    Response(Value),
+    /// Deferred until the turn ends, or dropped as malformed.
+    Handled,
+}
+
+/// Sort a parent line seen mid-turn. The request form of `session/cancel` is
+/// acknowledged; any other host message is deferred so it is still handled,
+/// in order, once the turn ends.
+fn mid_turn_line<W>(
+    line: Option<String>,
     write_acp: &mut W,
-    next_id: &mut u64,
-) -> Result<crate::codex::ask_user::UserInputDecision, AgentError>
+    deferred: &mut VecDeque<String>,
+) -> MidTurn
 where
-    R: tokio::io::AsyncBufRead + Unpin + Send,
     W: FnMut(Value) -> Result<(), AgentError> + Send,
 {
-    use crate::codex::ask_user::{UserInputDecision, merge_answers};
-    use tokio::io::AsyncBufReadExt;
+    let Some(line) = line else {
+        return MidTurn::Cancel;
+    };
+    let Ok(msg) = serde_json::from_str::<Value>(&line) else {
+        return MidTurn::Handled;
+    };
+    match msg.get("method").and_then(Value::as_str) {
+        Some("session/cancel") => {
+            if let Some(id) = msg.get("id") {
+                let _ = write_acp(json!({ "jsonrpc": "2.0", "id": id, "result": {} }));
+            }
+            MidTurn::Cancel
+        }
+        Some(_) => {
+            deferred.push_back(line);
+            MidTurn::Handled
+        }
+        None => MidTurn::Response(msg),
+    }
+}
 
+/// Issue parent `session/request_permission` for each question and merge
+/// answers. Any declined question declines the whole questionnaire; a cancel
+/// returns `None` so the caller stops the turn.
+async fn service_parent_choice<W>(
+    user_input_params: &Value,
+    session_id: &str,
+    parent: &mut ParentLines,
+    write_acp: &mut W,
+    deferred: &mut VecDeque<String>,
+    next_id: &mut u64,
+) -> Result<Option<UserInputDecision>, AgentError>
+where
+    W: FnMut(Value) -> Result<(), AgentError> + Send,
+{
     let questions = decode_user_input(user_input_params);
     if questions.is_empty() {
-        return Ok(UserInputDecision::Cancelled);
+        return Ok(Some(UserInputDecision::Cancelled));
     }
     let tool_call_id = user_input_params
         .get("itemId")
@@ -364,20 +456,12 @@ where
         });
         write_acp(request)?;
 
-        // Read parent stdin until we see the response for this request id.
-        let mut line = String::new();
+        // Read parent lines until the response for this request id.
         let decision = loop {
-            line.clear();
-            let n = parent_reader
-                .read_line(&mut line)
-                .await
-                .map_err(|e| AgentError::Process(format!("read parent acp: {e}")))?;
-            if n == 0 {
-                break UserInputDecision::Cancelled;
-            }
-            let msg: Value = match serde_json::from_str(line.trim_end()) {
-                Ok(v) => v,
-                Err(_) => continue,
+            let msg = match mid_turn_line(parent.recv().await, write_acp, deferred) {
+                MidTurn::Cancel => return Ok(None),
+                MidTurn::Handled => continue,
+                MidTurn::Response(msg) => msg,
             };
             let id_match = match msg.get("id") {
                 Some(Value::Number(n)) => n.as_u64() == Some(req_id),
@@ -385,25 +469,24 @@ where
                 _ => false,
             };
             if !id_match {
-                // Ignore other parent messages (e.g. cancel) during the wait.
                 continue;
             }
             if let Some(result) = msg.get("result") {
                 break decision_from_parent_result(result, &q.id, &q.options);
             }
-            // Parent error → cancel questionnaire.
+            // Parent error → decline questionnaire.
             break UserInputDecision::Cancelled;
         };
 
         match decision {
-            UserInputDecision::Cancelled => return Ok(UserInputDecision::Cancelled),
+            UserInputDecision::Cancelled => return Ok(Some(UserInputDecision::Cancelled)),
             UserInputDecision::Accepted { answers } => parts.push(answers),
         }
     }
 
-    Ok(UserInputDecision::Accepted {
+    Ok(Some(UserInputDecision::Accepted {
         answers: merge_answers(parts),
-    })
+    }))
 }
 
 #[cfg(test)]
@@ -417,7 +500,11 @@ mod tests {
 
     /// Scripted `codex` peer: argv is ignored; speaks App Server JSON-RPC on stdio.
     const SCRIPTED_CODEX_PY: &str = r#"
-import json, sys
+import json, os, signal, sys, time
+
+if os.environ.get("PID_FILE"):
+    with open(os.environ["PID_FILE"], "w") as f:
+        f.write(str(os.getpid()))
 
 def reply(id, result):
     print(json.dumps({"id": id, "result": result}), flush=True)
@@ -428,6 +515,14 @@ def err(id, message):
 threads = set()
 turn_n = 0
 policy_rejected = False
+# (thread id, turn id) of a turn held open until interrupted.
+hanging = None
+
+def say(tid, turn_id, text):
+    print(json.dumps({
+        "method": "item/agentMessage/delta",
+        "params": {"threadId": tid, "turnId": turn_id, "itemId": "msg-x", "delta": text},
+    }), flush=True)
 
 for line in sys.stdin:
     line = line.strip()
@@ -530,6 +625,23 @@ for line in sys.stdin:
             "method": "turn/started",
             "params": {"threadId": tid, "turn": turn},
         }), flush=True)
+        texts = [b.get("text") for b in inputs if isinstance(b, dict)]
+        if "STUCK" in texts:
+            # Ignore interrupts, SIGTERM, and stdin closing.
+            signal.signal(signal.SIGTERM, signal.SIG_IGN)
+            while True:
+                time.sleep(1)
+        if "HANG" in texts or "ASK" in texts:
+            hanging = (tid, turn_id)
+            if "ASK" in texts:
+                print(json.dumps({
+                    "id": 900,
+                    "method": "item/tool/requestUserInput",
+                    "params": {"threadId": tid, "turnId": turn_id, "itemId": "ask-1",
+                               "questions": [{"id": "q1", "question": "Pick",
+                                              "options": [{"label": "A"}, {"label": "B"}]}]},
+                }), flush=True)
+            continue
         # Stream assistant text before completion so profile updates are live.
         print(json.dumps({
             "method": "item/agentMessage/delta",
@@ -570,33 +682,76 @@ for line in sys.stdin:
         }), flush=True)
     elif method == "turn/interrupt":
         reply(mid, {})
+        if hanging:
+            tid, turn_id = hanging
+            hanging = None
+            say(tid, turn_id, "interrupted")
+            print(json.dumps({
+                "method": "turn/completed",
+                "params": {"threadId": tid,
+                           "turn": {"id": turn_id, "items": [], "status": "interrupted"}},
+            }), flush=True)
+    elif mid == 900:
+        # The host's answer to the user-input request.
+        tid, turn_id = hanging
+        say(tid, turn_id, "user-input:" + ("declined" if "error" in msg else "accepted"))
     elif mid is not None:
         err(mid, f"unknown method {method}")
 "#;
 
+    fn scripted_command() -> Command {
+        let mut cmd = Command::new("python3");
+        cmd.arg("-u")
+            .arg("-c")
+            .arg(SCRIPTED_CODEX_PY)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .kill_on_drop(true);
+        cmd
+    }
+
     fn scripted_factory() -> CodexSpawnFactory {
-        Arc::new(|| {
-            let mut cmd = Command::new("python3");
-            cmd.arg("-u")
-                .arg("-c")
-                .arg(SCRIPTED_CODEX_PY)
-                .stdin(Stdio::piped())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::null())
-                .kill_on_drop(true);
+        Arc::new(scripted_command)
+    }
+
+    /// Scripted app-server that writes its pid to `pid_file`.
+    fn pid_factory(pid_file: std::path::PathBuf) -> CodexSpawnFactory {
+        Arc::new(move || {
+            let mut cmd = scripted_command();
+            cmd.env("PID_FILE", &pid_file);
             cmd
         })
     }
 
-    async fn prompt_with_updates(
+    /// True once the process in `pid_file` no longer exists.
+    #[cfg(unix)]
+    fn gone(pid_file: &std::path::Path) -> bool {
+        let pid: i32 = std::fs::read_to_string(pid_file).unwrap().parse().unwrap();
+        // SAFETY: signal 0 only probes for existence.
+        unsafe { libc::kill(pid, 0) != 0 }
+    }
+
+    fn cancel_notification() -> String {
+        json!({ "jsonrpc": "2.0", "method": "session/cancel", "params": { "sessionId": "any" } })
+            .to_string()
+    }
+
+    /// Run a prompt whose parent lines come from `parent`; every line the
+    /// agent writes to the parent goes to `written`.
+    async fn prompt_with_parent(
         agent: &mut Agent,
         session_id: &str,
         text: &str,
-    ) -> Result<(Value, Vec<Value>), AgentError> {
+        parent: &mut ParentLines,
+        written: mpsc::UnboundedSender<Value>,
+    ) -> (Result<Value, AgentError>, Vec<Value>) {
         let mut updates = Vec::new();
         let mut sink = |u: Value| updates.push(u);
-        let mut parent = tokio::io::BufReader::new(tokio::io::empty());
-        let mut write = |_m: Value| -> Result<(), AgentError> { Ok(()) };
+        let mut write = |m: Value| -> Result<(), AgentError> {
+            let _ = written.send(m);
+            Ok(())
+        };
         let result = agent
             .run_prompt(
                 &json!({
@@ -604,11 +759,24 @@ for line in sys.stdin:
                     "prompt": [{ "type": "text", "text": text }],
                 }),
                 &mut sink,
-                &mut parent,
+                parent,
                 &mut write,
             )
-            .await?;
-        Ok((result, updates))
+            .await;
+        (result, updates)
+    }
+
+    async fn prompt_with_updates(
+        agent: &mut Agent,
+        session_id: &str,
+        text: &str,
+    ) -> Result<(Value, Vec<Value>), AgentError> {
+        // The sender stays alive so the parent never reads as closed.
+        let (_parent_tx, mut parent) = mpsc::unbounded_channel();
+        let (written, _) = mpsc::unbounded_channel();
+        let (result, updates) =
+            prompt_with_parent(agent, session_id, text, &mut parent, written).await;
+        Ok((result?, updates))
     }
 
     async fn prompt_ok(agent: &mut Agent, session_id: &str, text: &str) -> Value {
@@ -655,7 +823,7 @@ for line in sys.stdin:
                 flag.store(true, AtomicOrdering::SeqCst);
             }
         };
-        let mut parent = tokio::io::BufReader::new(tokio::io::empty());
+        let (_parent_tx, mut parent) = mpsc::unbounded_channel();
         let mut write = |_m: Value| -> Result<(), AgentError> { Ok(()) };
         let result = agent
             .run_prompt(
@@ -913,5 +1081,161 @@ for line in sys.stdin:
         );
         assert!(agent.has_hot_app_server());
         agent.cancel(None).await;
+    }
+
+    /// Open a session on `agent` and return its id.
+    async fn open_session(agent: &mut Agent) -> String {
+        agent
+            .session_new(&json!({ "cwd": std::env::temp_dir().to_string_lossy() }))
+            .await
+            .unwrap()["sessionId"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    }
+
+    fn update_texts(updates: &[Value]) -> Vec<String> {
+        updates
+            .iter()
+            .filter_map(|u| u.pointer("/update/content/text").and_then(Value::as_str))
+            .map(str::to_string)
+            .collect()
+    }
+
+    /// @spec harness/openai-codex Cancel: A cancel notification during a turn interrupts Codex and answers cancelled
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_cancel_notification_interrupts_codex_and_answers_cancelled() {
+        let dir = tempfile::tempdir().unwrap();
+        let pid_file = dir.path().join("codex.pid");
+        let mut agent = Agent::with_factory(pid_factory(pid_file.clone()));
+        let sid = open_session(&mut agent).await;
+        let (parent_tx, mut parent) = mpsc::unbounded_channel();
+        let (written, _) = mpsc::unbounded_channel();
+
+        let ((result, updates), ()) = tokio::join!(
+            prompt_with_parent(&mut agent, &sid, "HANG", &mut parent, written),
+            async {
+                tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+                parent_tx.send(cancel_notification()).unwrap();
+            }
+        );
+
+        assert_eq!(result.unwrap()["stopReason"], "cancelled");
+        assert!(
+            update_texts(&updates).contains(&"interrupted".to_string()),
+            "codex received turn/interrupt: {updates:?}"
+        );
+        assert!(gone(&pid_file), "app-server still running");
+        assert!(!agent.has_hot_app_server());
+    }
+
+    #[tokio::test]
+    async fn a_parent_request_mid_turn_is_deferred_until_the_turn_ends() {
+        let mut agent = Agent::with_factory(scripted_factory());
+        let sid = open_session(&mut agent).await;
+        let (parent_tx, mut parent) = mpsc::unbounded_channel();
+        let (written, _) = mpsc::unbounded_channel();
+        let load = json!({
+            "jsonrpc": "2.0",
+            "id": 7,
+            "method": "session/load",
+            "params": { "sessionId": sid },
+        })
+        .to_string();
+
+        let ((result, _), ()) = tokio::join!(
+            prompt_with_parent(&mut agent, &sid, "HANG", &mut parent, written),
+            async {
+                tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+                parent_tx.send(load.clone()).unwrap();
+                parent_tx.send(cancel_notification()).unwrap();
+            }
+        );
+
+        assert_eq!(result.unwrap()["stopReason"], "cancelled");
+        assert_eq!(agent.next_deferred(), Some(load));
+        assert_eq!(agent.next_deferred(), None);
+    }
+
+    /// @spec harness/openai-codex Cancel: A cancel during a structured question ends the questionnaire and the turn
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_cancel_during_a_structured_question_ends_questionnaire_and_turn() {
+        let mut agent = Agent::with_factory(scripted_factory());
+        let sid = open_session(&mut agent).await;
+        let (parent_tx, mut parent) = mpsc::unbounded_channel();
+        let (written, mut written_rx) = mpsc::unbounded_channel();
+
+        let ((result, updates), ()) = tokio::join!(
+            prompt_with_parent(&mut agent, &sid, "ASK", &mut parent, written),
+            async {
+                let request = written_rx.recv().await.expect("permission request");
+                assert_eq!(request["method"], "session/request_permission");
+                parent_tx.send(cancel_notification()).unwrap();
+            }
+        );
+
+        assert_eq!(result.unwrap()["stopReason"], "cancelled");
+        assert!(
+            update_texts(&updates).contains(&"user-input:declined".to_string()),
+            "questionnaire completed as cancelled: {updates:?}"
+        );
+    }
+
+    /// @spec harness/openai-codex Cancel: An app-server that ignores the interrupt is stopped by signals
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_app_server_that_ignores_the_interrupt_is_stopped_by_signals() {
+        let dir = tempfile::tempdir().unwrap();
+        let pid_file = dir.path().join("codex.pid");
+        let mut agent = Agent::with_factory(pid_factory(pid_file.clone()));
+        let sid = open_session(&mut agent).await;
+        let (parent_tx, mut parent) = mpsc::unbounded_channel();
+        let (written, _) = mpsc::unbounded_channel();
+
+        let cancelled_at = std::sync::Mutex::new(None);
+        let ((result, _), ()) = tokio::join!(
+            prompt_with_parent(&mut agent, &sid, "STUCK", &mut parent, written),
+            async {
+                tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+                *cancelled_at.lock().unwrap() = Some(tokio::time::Instant::now());
+                parent_tx.send(cancel_notification()).unwrap();
+            }
+        );
+
+        assert_eq!(result.unwrap()["stopReason"], "cancelled");
+        let elapsed = cancelled_at.lock().unwrap().unwrap().elapsed();
+        let budget = crate::codex::INTERRUPT_WAIT + crate::codex::TERM_WAIT;
+        assert!(
+            elapsed < budget + std::time::Duration::from_millis(500),
+            "{elapsed:?}"
+        );
+        assert!(gone(&pid_file), "app-server still running");
+    }
+
+    /// @spec harness/openai-codex Cancel: The parent closing stdin mid-turn stops Codex
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn the_parent_closing_stdin_mid_turn_stops_codex() {
+        let dir = tempfile::tempdir().unwrap();
+        let pid_file = dir.path().join("codex.pid");
+        let mut agent = Agent::with_factory(pid_factory(pid_file.clone()));
+        let sid = open_session(&mut agent).await;
+        let (parent_tx, mut parent) = mpsc::unbounded_channel::<String>();
+        let (written, _) = mpsc::unbounded_channel();
+
+        let ((result, _), ()) = tokio::join!(
+            prompt_with_parent(&mut agent, &sid, "HANG", &mut parent, written),
+            async move {
+                tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+                drop(parent_tx);
+            }
+        );
+
+        assert_eq!(result.unwrap()["stopReason"], "cancelled");
+        assert!(gone(&pid_file), "app-server still running");
+        // The main loop exits once the closed parent reads as `None`.
+        assert!(parent.recv().await.is_none());
     }
 }

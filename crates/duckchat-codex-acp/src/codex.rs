@@ -9,6 +9,8 @@ mod map;
 mod spawn;
 
 pub use app_server::{AppServer, AppServerError, TurnStreamEvent};
+#[cfg(test)]
+pub(crate) use app_server::{INTERRUPT_WAIT, TERM_WAIT};
 pub use content::acp_prompt_to_turn_input;
 pub use map::map_notification;
 pub use spawn::{CodexSpawnFactory, default_spawn_factory};

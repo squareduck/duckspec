@@ -8,6 +8,7 @@ use std::collections::HashMap;
 use std::process::Stdio;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -20,6 +21,12 @@ use super::ask_user::{
     is_ordinary_approval_method, is_user_input_method,
 };
 use super::spawn::CodexSpawnFactory;
+
+/// How long an interrupted turn may take to reach `turn/completed`.
+pub(crate) const INTERRUPT_WAIT: Duration = Duration::from_millis(1500);
+/// How long the app-server may take to exit after SIGTERM before SIGKILL.
+/// With [`INTERRUPT_WAIT`] this stays below the host's cancel grace (3 s).
+pub(crate) const TERM_WAIT: Duration = Duration::from_millis(500);
 
 /// Errors from the App Server process or protocol.
 #[derive(Debug)]
@@ -326,27 +333,61 @@ impl AppServer {
         self.write_line(&msg).await
     }
 
-    /// Best-effort cancel of an in-flight turn before ending process heat.
-    pub async fn turn_interrupt(
+    /// Interrupt an in-flight turn and drain until its `turn/completed`, for
+    /// up to [`INTERRUPT_WAIT`]. Notifications are still handed to
+    /// `on_notification`; user-input requests are declined.
+    pub async fn interrupt_turn(
         &mut self,
         thread_id: &str,
         turn_id: &str,
-    ) -> Result<(), AppServerError> {
-        let _ = self
-            .request(
-                "turn/interrupt",
-                json!({
-                    "threadId": thread_id,
-                    "turnId": turn_id,
-                }),
-            )
-            .await;
-        Ok(())
+        on_notification: &mut (dyn FnMut(Value) + Send),
+    ) {
+        let _ = tokio::time::timeout(INTERRUPT_WAIT, async {
+            let params = json!({ "threadId": thread_id, "turnId": turn_id });
+            if self.request("turn/interrupt", params).await.is_err() {
+                return;
+            }
+            loop {
+                match self.next_stream_event().await {
+                    Ok(TurnStreamEvent::Notification(ev)) => {
+                        let completed = ev.get("method").and_then(Value::as_str)
+                            == Some("turn/completed")
+                            && ev.pointer("/params/turn/id").and_then(Value::as_str)
+                                == Some(turn_id);
+                        on_notification(ev);
+                        if completed {
+                            return;
+                        }
+                    }
+                    Ok(TurnStreamEvent::UserInput(need)) => {
+                        let _ = self
+                            .complete_user_input(&need.rpc_id, &UserInputDecision::Cancelled)
+                            .await;
+                    }
+                    Err(_) => return,
+                }
+            }
+        })
+        .await;
     }
 
-    pub async fn kill(mut self) {
+    /// End the app-server: SIGTERM so it can clean up its own tools, then
+    /// SIGKILL after [`TERM_WAIT`]. Reaps it.
+    pub async fn stop(mut self) {
         self.reader.abort();
-        let _ = self.child.kill().await;
+        #[cfg(unix)]
+        if let Some(pid) = self.child.id() {
+            // SAFETY: `kill` takes plain integers and has no memory preconditions.
+            unsafe {
+                libc::kill(pid as libc::pid_t, libc::SIGTERM);
+            }
+        }
+        if tokio::time::timeout(TERM_WAIT, self.child.wait())
+            .await
+            .is_err()
+        {
+            let _ = self.child.kill().await;
+        }
         let _ = self.child.wait().await;
     }
 

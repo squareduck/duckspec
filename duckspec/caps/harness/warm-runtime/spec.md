@@ -28,7 +28,7 @@ handles SHALL NOT share oneshot work with each other.
 - **AND** the result is a plain-text title string
 
 > test: code
-> - crates/duckchat/src/worker.rs:712
+> - crates/duckchat/src/worker.rs:722
 
 ### Scenario: Reply suggestions are requested through the chat handle
 
@@ -38,7 +38,7 @@ handles SHALL NOT share oneshot work with each other.
 - **AND** the result is a list of reply strings
 
 > test: code
-> - crates/duckchat/src/worker.rs:738
+> - crates/duckchat/src/worker.rs:748
 
 ## Requirement: Lazy activation
 
@@ -56,7 +56,7 @@ step.
 - **THEN** the turn completes without requiring a separate pre-warm call
 
 > test: code
-> - crates/duckchat/src/worker.rs:764
+> - crates/duckchat/src/worker.rs:774
 
 ### Scenario: Oneshot after first send needs no separate pre-warm API
 
@@ -65,7 +65,7 @@ step.
 - **THEN** the request completes without a separate pre-warm call from the caller
 
 > test: code
-> - crates/duckchat/src/worker.rs:791
+> - crates/duckchat/src/worker.rs:801
 
 ## Requirement: Oneshot serialization and isolation
 
@@ -86,7 +86,7 @@ history.
 - **AND** the oneshot path did not run the two prompts concurrently
 
 > test: code
-> - crates/duckchat/src/worker.rs:815
+> - crates/duckchat/src/worker.rs:825
 
 ### Scenario: A second oneshot call does not resume the prior oneshot session
 
@@ -95,12 +95,13 @@ history.
 - **THEN** the second call does not resume the prior oneshot conversation
 
 > test: code
-> - crates/duckchat/src/worker.rs:852
+> - crates/duckchat/src/worker.rs:862
 
 ## Requirement: Cancel and re-warm
 
-Cancel always ends main heat, with or without a turn in progress. It leaves the oneshot
-path alone, and the handle can still run later turns.
+Cancel always ends main heat, with or without a turn in progress, and a cancelled turn
+completes only once that heat is gone. It leaves the oneshot path alone, and the handle
+can still run later turns.
 
 ### Scenario: After cancel, a later turn on the same handle can complete
 
@@ -109,7 +110,7 @@ path alone, and the handle can still run later turns.
 - **THEN** the later turn can complete
 
 > test: code
-> - crates/duckchat/src/worker.rs:889
+> - crates/duckchat/src/worker.rs:899
 
 ### Scenario: Cancel with no turn in progress ends main heat
 
@@ -119,7 +120,23 @@ path alone, and the handle can still run later turns.
 - **AND** a later turn on that handle can complete
 
 > test: code
-> - crates/duckchat/src/worker.rs:958
+> - crates/duckchat/src/worker.rs:1078
+
+### Scenario: A send queued behind a cancel runs on a fresh process
+
+- **GIVEN** a chat agent handle with a main turn in flight on a hot path
+
+- **AND** another send queued on that handle
+
+- **WHEN** the handle is cancelled
+
+- **THEN** the cancelled turn's completion is reported only after the old main process has
+  ended
+
+- **AND** the queued send runs on a newly started main process
+
+> test: code
+> - crates/duckchat/src/worker.rs:987
 
 ## Requirement: Cold-capable harnesses
 
@@ -137,7 +154,7 @@ process.
 - **THEN** the request completes with a plain-text title string
 
 > test: code
-> - crates/duckchat/src/worker.rs:990
+> - crates/duckchat/src/worker.rs:1110
 
 ## Requirement: Oneshot call budget and recovery
 
@@ -161,7 +178,7 @@ path.
 - **AND** the call does not remain in flight indefinitely past the budget
 
 > test: code
-> - crates/duckchat/src/worker.rs:1018
+> - crates/duckchat/src/worker.rs:1138
 
 ### Scenario: Later oneshot succeeds after prior oneshot failure
 
@@ -171,7 +188,7 @@ path.
 - **THEN** that subsequent call can complete with a result
 
 > test: code
-> - crates/duckchat/src/worker.rs:1075
+> - crates/duckchat/src/worker.rs:1195
 
 ## Requirement: Between-turn delivery
 
@@ -190,4 +207,4 @@ events forwards nothing.
 - **AND** no turn is started to deliver it
 
 > test: code
-> - crates/duckchat/src/worker.rs:931
+> - crates/duckchat/src/worker.rs:1051

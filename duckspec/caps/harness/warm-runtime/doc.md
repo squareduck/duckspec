@@ -13,7 +13,8 @@ always go through the handle.
   │     conversation turns
   │     process-hot after first send when the harness supports it
   │     events forwarded between turns
-  │     cancel (any time) ends main heat; next turn may re-warm
+  │     cancel (any time) ends main heat, completion follows teardown;
+  │     next turn re-warms
   │
   └─ oneshot path (single, shared)
         title summary + reply suggestions

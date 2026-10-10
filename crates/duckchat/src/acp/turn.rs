@@ -34,6 +34,10 @@ use super::launch::AgentLaunch;
 /// The ACP JSON-RPC protocol version this client speaks.
 const PROTOCOL_VERSION: u64 = 1;
 
+/// How long ending a child waits for it to exit on its own before the process
+/// group is killed.
+pub(crate) const CANCEL_GRACE: Duration = Duration::from_secs(3);
+
 /// A boxed async line source / sink. Boxing keeps [`AcpTurn`] non-generic over
 /// the transport so the real spawn path and the in-memory test peer share one
 /// type.
@@ -46,6 +50,9 @@ pub struct AcpTurn {
     /// The spawned agent child. `None` in tests, which drive a scripted
     /// in-memory peer instead of a live process.
     child: Option<Child>,
+    /// Process group the child leads; every process it starts inherits it.
+    /// Taken by the sweep, so the group is killed at most once.
+    pgid: Option<u32>,
     writer: Writer,
     /// Whole messages from the reader pump, delivered whether or not a request
     /// is waiting for one.
@@ -53,6 +60,14 @@ pub struct AcpTurn {
     /// Set once the pump reported the agent's stdout closed.
     closed: bool,
     next_id: u64,
+}
+
+impl Drop for AcpTurn {
+    /// A child dropped without [`AcpTurn::end`] (panic, abort, quit) still
+    /// takes its process group with it.
+    fn drop(&mut self) {
+        self.kill_group();
+    }
 }
 
 /// What the reader pump hands to the client: one whole JSON-RPC message, a
@@ -115,6 +130,7 @@ impl AcpTurn {
     /// runtime.
     fn new(child: Option<Child>, writer: Writer, reader: Reader) -> Self {
         Self {
+            pgid: child.as_ref().and_then(Child::id),
             child,
             writer,
             inbox: spawn_reader_pump(reader),
@@ -142,7 +158,8 @@ impl AcpTurn {
     /// [`AcpTurn::initialize`] next.
     ///
     /// The launch's argv is used **as-is**: no harness-specific flags are
-    /// appended. Only `current_dir`, stdio pipes, and `kill_on_drop` are set.
+    /// appended. Only `current_dir`, stdio pipes, and a fresh process group
+    /// are set; [`AcpTurn::end`] and `Drop` sweep that group.
     pub async fn spawn_with(launch: &AgentLaunch, cwd: &Path) -> Result<Self, Error> {
         use std::process::Stdio;
 
@@ -150,8 +167,9 @@ impl AcpTurn {
         cmd.current_dir(cwd)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .kill_on_drop(true);
+            .stderr(Stdio::null());
+        #[cfg(unix)]
+        cmd.process_group(0);
 
         let mut child = cmd
             .spawn()
@@ -248,7 +266,8 @@ impl AcpTurn {
     /// (Grok-style knobs; harnesses that do not support it simply omit it).
     /// `effort` is not set here: oneshot title and reply sends omit it.
     /// `cancel` is checked cooperatively between protocol lines: a flipped flag
-    /// kills the child and returns [`Error::Cancelled`].
+    /// sends `session/cancel`, drains up to the 3 s cancel grace, ends the child,
+    /// and returns [`Error::Cancelled`].
     pub async fn prompt(
         &mut self,
         session_id: &str,
@@ -387,16 +406,47 @@ impl AcpTurn {
         }
     }
 
-    /// Best-effort cancel: kill the agent child.
-    pub async fn cancel(&mut self) {
+    /// End this agent child: close its stdin, wait up to `grace` for it to
+    /// exit, then kill its whole process group. Idempotent.
+    pub async fn end(&mut self, grace: Duration) {
+        // Dropping stdin is the agent's cue to tear down on its own.
+        self.writer = Box::pin(tokio::io::sink());
         if let Some(child) = self.child.as_mut() {
-            let _ = child.start_kill();
+            let _ = tokio::time::timeout(grace, child.wait()).await;
+        }
+        self.kill_group();
+        if let Some(child) = self.child.as_mut() {
+            let _ = child.wait().await;
+        }
+    }
+
+    /// Kill the child's process group, reaching descendants the child left
+    /// behind even after it exited. Runs at most once.
+    fn kill_group(&mut self) {
+        let Some(pgid) = self.pgid.take() else {
+            return;
+        };
+        #[cfg(unix)]
+        // SAFETY: `killpg` takes plain integers and has no memory preconditions.
+        unsafe {
+            libc::killpg(pgid as libc::pid_t, libc::SIGKILL);
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = pgid;
+            if let Some(child) = self.child.as_mut() {
+                let _ = child.start_kill();
+            }
         }
     }
 
     /// Issue a JSON-RPC request and pump messages until the `id`-matched
     /// response arrives. `session/update` notifications are handed to
     /// `on_update`; agent→client requests are classified via `host`.
+    ///
+    /// On cancel the child is always ended. An in-flight `session/prompt` is
+    /// first asked to stop with `session/cancel` and drained for up to
+    /// [`CANCEL_GRACE`].
     async fn request(
         &mut self,
         method: &str,
@@ -407,6 +457,7 @@ impl AcpTurn {
     ) -> Result<Value, Error> {
         let id = self.next_id;
         self.next_id += 1;
+        let session_id = params.get("sessionId").cloned();
         self.write_message(&json!({
             "jsonrpc": "2.0",
             "id": id,
@@ -415,19 +466,90 @@ impl AcpTurn {
         }))
         .await?;
 
+        let result = self
+            .await_response(id, method, on_update, cancel, host)
+            .await;
+        if matches!(result, Err(Error::Cancelled)) {
+            if let ClientRequestHost::Interactive { pending, .. } = host {
+                pending.cancel_all();
+            }
+            let answered = match (method, session_id) {
+                ("session/prompt", Some(session_id)) => {
+                    self.cancel_prompt(id, session_id, on_update).await
+                }
+                _ => false,
+            };
+            // A clean reply leaves the agent tearing down on its own; anything
+            // else has already used up the grace.
+            let grace = if answered {
+                CANCEL_GRACE
+            } else {
+                Duration::ZERO
+            };
+            self.end(grace).await;
+        }
+        result
+    }
+
+    /// Ask the agent to stop prompt `id` and drain until it answers, for up to
+    /// [`CANCEL_GRACE`]. Updates are still delivered; agent requests are
+    /// answered as cancelled. Returns whether the prompt was answered in time.
+    async fn cancel_prompt(
+        &mut self,
+        id: u64,
+        session_id: Value,
+        on_update: &mut (dyn FnMut(&Value) + Send),
+    ) -> bool {
+        let notified = self
+            .write_message(&json!({
+                "jsonrpc": "2.0",
+                "method": "session/cancel",
+                "params": { "sessionId": session_id },
+            }))
+            .await;
+        if notified.is_err() {
+            return false;
+        }
+        let deadline = tokio::time::Instant::now() + CANCEL_GRACE;
+        loop {
+            let msg = match tokio::time::timeout_at(deadline, self.read_message()).await {
+                Err(_elapsed) => return false,
+                Ok(Err(_)) if self.closed => return false,
+                Ok(Err(_)) => continue,
+                Ok(Ok(msg)) => msg,
+            };
+            match (msg.get("method").and_then(Value::as_str), msg.get("id")) {
+                (None, Some(resp_id)) if resp_id == &json!(id) => return true,
+                (Some(method), Some(req_id)) => {
+                    let params = msg.get("params").cloned().unwrap_or(Value::Null);
+                    let result = cancelled_agent_request_result(method, &params);
+                    if self.write_result(req_id.clone(), result).await.is_err() {
+                        return false;
+                    }
+                }
+                (Some("session/update"), None) => {
+                    if let Some(p) = msg.get("params") {
+                        on_update(p);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// Pump messages until the response to request `id` arrives.
+    async fn await_response(
+        &mut self,
+        id: u64,
+        method: &str,
+        on_update: &mut (dyn FnMut(&Value) + Send),
+        cancel: &CancelToken,
+        host: ClientRequestHost<'_>,
+    ) -> Result<Value, Error> {
         loop {
             // Cooperative cancellation while waiting for the next line, so a
             // hung peer does not ignore cancel until the next message arrives.
-            let msg = match self.read_message_cancellable(cancel).await {
-                Ok(m) => m,
-                Err(Error::Cancelled) => {
-                    if let ClientRequestHost::Interactive { pending, .. } = host {
-                        pending.cancel_all();
-                    }
-                    return Err(Error::Cancelled);
-                }
-                Err(e) => return Err(e),
-            };
+            let msg = self.read_message_cancellable(cancel).await?;
             let has_method = msg.get("method").is_some();
             match (has_method, msg.get("id")) {
                 // A response: `id` present, no `method`.
@@ -538,7 +660,6 @@ impl AcpTurn {
                 let result = encode_choice_result(&wire, &answer);
                 self.write_result(req_id, result).await?;
                 if cancel.is_cancelled() {
-                    self.cancel().await;
                     return Err(Error::Cancelled);
                 }
                 Ok(())
@@ -551,7 +672,6 @@ impl AcpTurn {
     async fn read_message_cancellable(&mut self, cancel: &CancelToken) -> Result<Value, Error> {
         loop {
             if cancel.is_cancelled() {
-                self.cancel().await;
                 return Err(Error::Cancelled);
             }
             match tokio::time::timeout(Duration::from_millis(25), self.read_message()).await {
@@ -765,6 +885,17 @@ fn permission_cancelled_result() -> Value {
             "outcome": "cancelled",
         }
     })
+}
+
+/// Answer an agent request that arrives while a cancel is draining.
+fn cancelled_agent_request_result(method: &str, params: &Value) -> Value {
+    match classify_agent_request(method, params) {
+        AgentRequestKind::ToolPermission { .. } => permission_cancelled_result(),
+        AgentRequestKind::UserChoice { wire, .. } => {
+            encode_choice_result(&wire, &UserChoiceAnswer::Cancelled)
+        }
+        AgentRequestKind::Unknown => Value::Null,
+    }
 }
 
 fn encode_choice_result(wire: &ChoiceWire, answer: &UserChoiceAnswer) -> Value {
@@ -1732,7 +1863,7 @@ mod tests {
         assert_eq!(reply["result"]["outcome"]["outcome"], "cancelled");
     }
 
-    // @spec harness/acp-client Mid-turn user choice: Turn cancel completes a pending choice as cancelled
+    // @spec harness/acp-client Turn cancel: Turn cancel completes a pending choice as cancelled
     #[tokio::test]
     async fn turn_cancel_completes_a_pending_choice_as_cancelled() {
         let (mut turn, written) = peer_with_midturn(|_prompt_id, mut writer| async move {

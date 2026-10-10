@@ -2,24 +2,21 @@
 
 The shared ACP client runtime drives every harness turn: it spawns a launch-parameterized
 agent child, opens or resumes a session, maps profile `session/update` notifications into
-neutral agent events, and keeps the main agent process warm across turns until cancel.
+neutral agent events, keeps the main agent process warm across turns until cancel, and
+ends every child it spawned without leaving its processes behind.
 
 The shared ACP client runtime drives every harness turn: it spawns a launch-parameterized
 agent child, opens or resumes a session, maps profile `session/update` notifications into
 neutral agent events, and keeps the main agent process warm across turns until cancel. A
 hot main path is read continuously, so session-scoped updates also arrive between turns.
-Initialize may carry optional per-model effort and catalog status, and a turn's effort
-level is copied onto `session/prompt` as `effort`.
+Cancel asks the agent to stop before forcing it, and ending a child ends its whole process
+group. Initialize may carry optional per-model effort and catalog status, and a turn's
+effort level is copied onto `session/prompt` as `effort`.
 
 ## Requirement: Launch-parameterized agent process
 
-The client SHALL spawn the agent process defined by the harness launch (program and
-arguments the provider supplies), not a hardcoded binary. When the main path is already
-process-hot, a subsequent turn SHALL reuse that agent process rather than spawning a new
-child. Cancelling an in-flight turn SHALL kill the main agent child; a later turn SHALL be
-allowed to spawn again and, when a prior session id is supplied, resume that id.
-
-> test: code
+The client runs whatever the harness launch names, and reuses a warm child instead of
+spawning per turn; after a cancel ends the child, a later turn may spawn again and resume.
 
 ### Scenario: The client spawns the launch-supplied agent command
 
@@ -28,7 +25,7 @@ allowed to spawn again and, when a prior session id is supplied, resume that id.
 - **THEN** the spawned agent process is that launch-supplied command
 
 > test: code
-> - crates/duckchat/src/acp/turn.rs:1316
+> - crates/duckchat/src/acp/turn.rs:1447
 
 ### Scenario: A second turn on a hot main path reuses the agent process
 
@@ -42,18 +39,18 @@ allowed to spawn again and, when a prior session id is supplied, resume that id.
   session id
 
 > test: code
-> - crates/duckchat/src/acp/runtime.rs:1139
+> - crates/duckchat/src/acp/runtime.rs:1142
 
 ### Scenario: After cancel, a later turn may spawn again and resume a prior session id
 
-- **GIVEN** a main path whose in-flight turn was cancelled (main agent child killed)
+- **GIVEN** a main path whose in-flight turn was cancelled
 - **AND** a prior conversation session id
 - **WHEN** a later turn is run with that session id
 - **THEN** the client may spawn a new agent process
 - **AND** it opens the session by resuming that id
 
 > test: code
-> - crates/duckchat/src/acp/runtime.rs:1180
+> - crates/duckchat/src/acp/runtime.rs:1183
 
 ## Requirement: Session open and resume
 
@@ -75,7 +72,7 @@ session-not-found outcome so the caller can drop the id and retry.
 - **AND** it surfaces the session id the agent assigned
 
 > test: code
-> - crates/duckchat/src/acp/turn.rs:1045
+> - crates/duckchat/src/acp/turn.rs:1176
 
 ### Scenario: A turn with a prior session id resumes that id
 
@@ -84,7 +81,7 @@ session-not-found outcome so the caller can drop the id and retry.
 - **THEN** it opens the session by resuming that same id
 
 > test: code
-> - crates/duckchat/src/acp/turn.rs:1269
+> - crates/duckchat/src/acp/turn.rs:1400
 
 ### Scenario: When the agent rebinds the session id during a turn, the client surfaces the rebound id
 
@@ -94,7 +91,7 @@ session-not-found outcome so the caller can drop the id and retry.
 - **THEN** it surfaces the rebound session id for the caller to persist
 
 > test: code
-> - crates/duckchat/src/acp/runtime.rs:1094
+> - crates/duckchat/src/acp/runtime.rs:1097
 
 ### Scenario: A failed load of a missing session surfaces session-not-found
 
@@ -103,7 +100,7 @@ session-not-found outcome so the caller can drop the id and retry.
 - **THEN** the outcome is session-not-found rather than a successful resume
 
 > test: code
-> - crates/duckchat/src/acp/turn.rs:1287
+> - crates/duckchat/src/acp/turn.rs:1418
 
 ## Requirement: Profile event translation
 
@@ -190,7 +187,7 @@ after the auto-allow.
 - **AND** the client does not emit a host user-choice event for that request
 
 > test: code
-> - crates/duckchat/src/acp/turn.rs:1488
+> - crates/duckchat/src/acp/turn.rs:1619
 
 ## Requirement: Mid-turn user choice
 
@@ -224,7 +221,7 @@ protocol-correct cancelled outcome for that request.
 - **AND** the agent request remains open until answered or cancelled
 
 > test: code
-> - crates/duckchat/src/acp/turn.rs:1545
+> - crates/duckchat/src/acp/turn.rs:1676
 
 ### Scenario: Host selected answer completes the pending request
 
@@ -234,7 +231,7 @@ protocol-correct cancelled outcome for that request.
 - **AND** the turn may continue after the completion
 
 > test: code
-> - crates/duckchat/src/acp/turn.rs:1624
+> - crates/duckchat/src/acp/turn.rs:1755
 
 ### Scenario: Host custom freeform answer completes the pending request
 
@@ -248,7 +245,7 @@ protocol-correct cancelled outcome for that request.
 - **AND** the request is not completed as cancelled
 
 > test: code
-> - crates/duckchat/src/acp/turn.rs:1949
+> - crates/duckchat/src/acp/turn.rs:2080
 
 ### Scenario: Host cancel completes the pending request as cancelled
 
@@ -257,16 +254,7 @@ protocol-correct cancelled outcome for that request.
 - **THEN** the agent request is completed as cancelled
 
 > test: code
-> - crates/duckchat/src/acp/turn.rs:1683
-
-### Scenario: Turn cancel completes a pending choice as cancelled
-
-- **GIVEN** a pending user-choice event on the main path
-- **WHEN** the in-flight turn is cancelled
-- **THEN** the agent request is completed as cancelled
-
-> test: code
-> - crates/duckchat/src/acp/turn.rs:1735
+> - crates/duckchat/src/acp/turn.rs:1814
 
 ### Scenario: Permission product choice carries prompt from tool title
 
@@ -284,7 +272,7 @@ protocol-correct cancelled outcome for that request.
 - **AND** the user-choice event carries the product options
 
 > test: code
-> - crates/duckchat/src/acp/turn.rs:1890
+> - crates/duckchat/src/acp/turn.rs:2021
 
 ## Requirement: Headless and oneshot safety
 
@@ -302,7 +290,7 @@ without parking on oneshot so headless oneshot work cannot deadlock.
 - **THEN** the call completes without waiting for a host UI answer
 
 > test: code
-> - crates/duckchat/src/acp/turn.rs:1800
+> - crates/duckchat/src/acp/turn.rs:1931
 
 ## Requirement: Initialize handshake metadata
 
@@ -321,7 +309,7 @@ that omits them stays a normal model list.
 - **AND** the second model carries no effort
 
 > test: code
-> - crates/duckchat/src/acp/turn.rs:1161
+> - crates/duckchat/src/acp/turn.rs:1292
 
 ### Scenario: Catalog status is optional handshake metadata
 
@@ -336,7 +324,7 @@ that omits them stays a normal model list.
 - **AND** the failed object keeps failed
 
 > test: code
-> - crates/duckchat/src/acp/turn.rs:1209
+> - crates/duckchat/src/acp/turn.rs:1340
 
 ## Requirement: Prompt effort
 
@@ -363,7 +351,7 @@ reasoning-mode field.
 - **AND** the turn with neither omits both
 
 > test: code
-> - crates/duckchat/src/acp/runtime.rs:972
+> - crates/duckchat/src/acp/runtime.rs:975
 
 ## Requirement: Out-of-turn updates
 
@@ -381,7 +369,7 @@ lost nor held back until the next turn.
 - **AND** delivery does not wait for a later turn to start
 
 > test: code
-> - crates/duckchat/src/acp/runtime.rs:868
+> - crates/duckchat/src/acp/runtime.rs:871
 
 ### Scenario: An agent request that arrives while idle is completed without host UI
 
@@ -391,7 +379,7 @@ lost nor held back until the next turn.
 - **AND** no user-choice event is emitted
 
 > test: code
-> - crates/duckchat/src/acp/runtime.rs:887
+> - crates/duckchat/src/acp/runtime.rs:890
 
 ### Scenario: An agent child that exits outside a cancel surfaces process end
 
@@ -401,7 +389,7 @@ lost nor held back until the next turn.
 - **AND** it does so whether or not a turn was in progress
 
 > test: code
-> - crates/duckchat/src/acp/runtime.rs:935
+> - crates/duckchat/src/acp/runtime.rs:938
 
 ### Scenario: A message arriving in pieces is delivered whole
 
@@ -411,4 +399,83 @@ lost nor held back until the next turn.
 - **AND** no part of the line is dropped
 
 > test: code
-> - crates/duckchat/src/acp/turn.rs:1082
+> - crates/duckchat/src/acp/turn.rs:1213
+
+## Requirement: Turn cancel
+
+Cancelling a turn asks the agent to stop before forcing it, bounded by the cancel grace,
+and ends the main child either way.
+
+> test: code
+
+### Scenario: A cancelled turn asks the agent to cancel and ends after its reply
+
+- **GIVEN** an in-flight main-path turn
+
+- **WHEN** the turn is cancelled
+
+- **THEN** the client sends `session/cancel` to the agent as a notification
+
+- **AND** updates the agent sends before replying are still delivered
+
+- **AND** the turn ends as cancelled once the agent answers the prompt, without waiting
+  out the cancel grace
+
+- **AND** the main agent child is then ended
+
+> test: code
+> - crates/duckchat/src/acp/runtime.rs:1588
+
+### Scenario: An agent that ignores cancel is ended after the cancel grace
+
+- **GIVEN** an in-flight main-path turn whose agent never answers the prompt
+- **WHEN** the turn is cancelled
+- **THEN** the turn ends as cancelled once the cancel grace expires
+- **AND** neither the agent nor any process it started is still running
+
+> test: code
+> - crates/duckchat/src/acp/runtime.rs:1634
+
+### Scenario: Turn cancel completes a pending choice as cancelled
+
+- **GIVEN** a pending user-choice event on the main path
+- **WHEN** the in-flight turn is cancelled
+- **THEN** the agent request is completed as cancelled
+
+> test: code
+> - crates/duckchat/src/acp/turn.rs:1866
+
+## Requirement: Child teardown
+
+A spawned agent child and everything it starts share one process group, and ending the
+child for any reason ends that group.
+
+> test: code
+
+### Scenario: Ending a child leaves none of its descendants running
+
+- **GIVEN** a hot main path whose agent has started a long-lived descendant process
+- **WHEN** the main path is shut down while idle
+- **THEN** neither the agent nor that descendant is still running
+
+> test: code
+> - crates/duckchat/src/acp/runtime.rs:1474
+
+### Scenario: A child that exits on its own does not leave descendants behind
+
+- **GIVEN** a hot main path whose agent has started a long-lived descendant process
+- **WHEN** the agent exits without a cancel
+- **THEN** the client emits a process-end event
+- **AND** that descendant is no longer running
+
+> test: code
+> - crates/duckchat/src/acp/runtime.rs:1490
+
+### Scenario: Dropping the client without teardown still ends the group
+
+- **GIVEN** a hot main path whose agent has started a long-lived descendant process
+- **WHEN** the client is dropped without being shut down
+- **THEN** neither the agent nor that descendant is still running
+
+> test: code
+> - crates/duckchat/src/acp/runtime.rs:1508

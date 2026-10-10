@@ -1,4 +1,4 @@
-//! Long-lived duplex `claude` child: spawn, write, interpret output, kill.
+//! Long-lived duplex `claude` child: spawn, write, interpret output, stop.
 //!
 //! A pump reads Claude's stdout into whole lines; the agent loop pulls them
 //! with [`ClaudeDuplex::next_line`] and turns each into a [`ClaudeLine`].
@@ -7,6 +7,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 #[cfg(test)]
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
 
 use serde_json::{Value, json};
 use tokio::io::AsyncWriteExt;
@@ -14,7 +15,8 @@ use tokio::process::{Child, ChildStdin, Command};
 use tokio::sync::mpsc;
 
 use super::ask_user::{
-    self, ASK_USER_QUESTION, PermissionDecision, encode_control_response, parse_control_permission,
+    self, ASK_USER_QUESTION, PermissionDecision, decision_from_cancelled, encode_control_response,
+    parse_control_permission,
 };
 use super::map::claude_line_to_updates;
 use super::protocol::ProtocolMsg;
@@ -24,6 +26,12 @@ use crate::pump;
 
 /// Session id held until a fresh process reports its native id.
 const UNBOUND_SESSION: &str = "pending-claude";
+
+/// How long an interrupted turn may take to reach its `result`.
+pub(crate) const INTERRUPT_WAIT: Duration = Duration::from_millis(1500);
+/// How long Claude may take to exit after SIGTERM before SIGKILL. With
+/// [`INTERRUPT_WAIT`] this stays below the host's cancel grace (3 s).
+pub(crate) const TERM_WAIT: Duration = Duration::from_millis(500);
 
 /// Arguments used when spawning an inner Claude process.
 #[derive(Debug, Clone)]
@@ -283,10 +291,53 @@ impl ClaudeDuplex {
         self.tasks.cancelled_updates(&self.session_id)
     }
 
-    /// Kill the inner Claude process (cancel / end heat).
-    pub async fn kill(mut self) {
-        let _ = self.child.kill().await;
-        let _ = self.child.wait().await;
+    /// Ask Claude to interrupt its current turn and drain until that turn's
+    /// `result`, for up to [`INTERRUPT_WAIT`]. Output is still handed to
+    /// `on_update`; questions are declined.
+    pub async fn interrupt(&mut self, on_update: &mut (dyn FnMut(Value) + Send)) {
+        let request = json!({
+            "type": "control_request",
+            "request_id": "duckchat-interrupt",
+            "request": { "subtype": "interrupt" },
+        });
+        if self.write_claude_line(&request).await.is_err() {
+            return;
+        }
+        let _ = tokio::time::timeout(INTERRUPT_WAIT, async {
+            while let Some(line) = self.next_line().await {
+                match self.interpret(&line).await {
+                    Ok(Some(ClaudeLine::TurnOutput(updates) | ClaudeLine::Background(updates))) => {
+                        updates.into_iter().for_each(&mut *on_update)
+                    }
+                    Ok(Some(ClaudeLine::Question { request_id, .. })) => {
+                        let _ = self.answer(&request_id, &decision_from_cancelled()).await;
+                    }
+                    Ok(Some(ClaudeLine::Result(_))) | Err(_) => return,
+                    Ok(None) => {}
+                }
+            }
+        })
+        .await;
+    }
+
+    /// End the inner Claude process: close its stdin and SIGTERM it so it can
+    /// clean up its own tools, then SIGKILL after [`TERM_WAIT`]. Reaps it.
+    pub async fn stop(self) {
+        let Self {
+            mut child, stdin, ..
+        } = self;
+        drop(stdin);
+        #[cfg(unix)]
+        if let Some(pid) = child.id() {
+            // SAFETY: `kill` takes plain integers and has no memory preconditions.
+            unsafe {
+                libc::kill(pid as libc::pid_t, libc::SIGTERM);
+            }
+        }
+        if tokio::time::timeout(TERM_WAIT, child.wait()).await.is_err() {
+            let _ = child.kill().await;
+        }
+        let _ = child.wait().await;
     }
 
     /// True while the child has not exited.
@@ -414,7 +465,7 @@ for line in sys.stdin:
                 .iter()
                 .any(|u| u["update"]["sessionUpdate"] == "agent_message_chunk")
         );
-        duplex.kill().await;
+        duplex.stop().await;
     }
 
     #[tokio::test]
@@ -445,7 +496,7 @@ for line in sys.stdin:
             1,
             "duplex-hot must not re-spawn"
         );
-        duplex.kill().await;
+        duplex.stop().await;
     }
 
     #[tokio::test]

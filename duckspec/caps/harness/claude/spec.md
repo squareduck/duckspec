@@ -60,7 +60,7 @@ Claude Code native session id.
 - **THEN** the open completes without starting the official `claude` process
 
 > test: code
-> - crates/duckchat-claude-acp/src/agent.rs:919
+> - crates/duckchat-claude-acp/src/agent.rs:997
 
 ### Scenario: A turn without a prior session opens a new session and surfaces Claude's native session id
 
@@ -70,7 +70,7 @@ Claude Code native session id.
 - **AND** it surfaces Claude Code's native session id
 
 > test: code
-> - crates/duckchat-claude-acp/src/agent.rs:1034
+> - crates/duckchat-claude-acp/src/agent.rs:1112
 
 ### Scenario: A turn with a prior Claude session id resumes that id
 
@@ -79,7 +79,7 @@ Claude Code native session id.
 - **THEN** it opens the session by resuming that same id
 
 > test: code
-> - crates/duckchat-claude-acp/src/agent.rs:1073
+> - crates/duckchat-claude-acp/src/agent.rs:1151
 
 ## Requirement: Duplex main heat
 
@@ -97,7 +97,7 @@ was spawned with this prompt's model and effort.
 - **AND** it opens the session by resuming that id
 
 > test: code
-> - crates/duckchat-claude-acp/src/agent.rs:1187
+> - crates/duckchat-claude-acp/src/agent.rs:1265
 
 ### Scenario: Hot process follows the prompt's model and effort
 
@@ -116,8 +116,8 @@ was spawned with this prompt's model and effort.
   has none
 
 > test: code
-> - crates/duckchat-claude-acp/src/agent.rs:1129
-> - crates/duckchat-claude-acp/src/agent.rs:1305
+> - crates/duckchat-claude-acp/src/agent.rs:1207
+> - crates/duckchat-claude-acp/src/agent.rs:1383
 
 ### Scenario: A model or effort change during an in-flight turn does not cancel that turn
 
@@ -126,7 +126,7 @@ was spawned with this prompt's model and effort.
 - **THEN** that turn is not cancelled
 
 > test: code
-> - crates/duckchat-claude-acp/src/agent.rs:1699
+> - crates/duckchat-claude-acp/src/agent.rs:1777
 
 ### Scenario: A title or reply oneshot leaves the main hot process in place
 
@@ -136,7 +136,7 @@ was spawned with this prompt's model and effort.
 - **AND** the oneshot does not pass an effort flag
 
 > test: code
-> - crates/duckchat-claude-acp/src/agent.rs:1785
+> - crates/duckchat-claude-acp/src/agent.rs:1863
 
 ### Scenario: A respawn reports its running tasks as cancelled before ending the process
 
@@ -146,7 +146,7 @@ was spawned with this prompt's model and effort.
 - **AND** only then kills the process and resumes the same native session id
 
 > test: code
-> - crates/duckchat-claude-acp/src/agent.rs:1388
+> - crates/duckchat-claude-acp/src/agent.rs:1466
 
 ## Requirement: Profile-compatible event emission
 
@@ -184,7 +184,7 @@ mapper serves every harness. Subagent work is represented only by its task.
   prompt result
 
 > test: code
-> - crates/duckchat-claude-acp/src/agent.rs:1260
+> - crates/duckchat-claude-acp/src/agent.rs:1338
 
 ### Scenario: A Claude tool call surfaces as profile tool use then result
 
@@ -383,7 +383,7 @@ required to use this preferred oneshot model (session model selection is separat
 - **THEN** it selects the preferred oneshot model
 
 > test: code
-> - crates/duckchat/src/acp/runtime.rs:1370
+> - crates/duckchat/src/acp/runtime.rs:1373
 
 ### Scenario: Oneshot model falls back when preferred is absent
 
@@ -395,7 +395,7 @@ required to use this preferred oneshot model (session model selection is separat
 - **THEN** it selects another advertised model rather than failing
 
 > test: code
-> - crates/duckchat/src/acp/runtime.rs:1386
+> - crates/duckchat/src/acp/runtime.rs:1389
 
 ## Requirement: Model discovery
 
@@ -502,7 +502,7 @@ starts on its own reach the host without being merged into the user's turns.
 - **AND** it does not wait for another prompt to do so
 
 > test: code
-> - crates/duckchat-claude-acp/src/agent.rs:1441
+> - crates/duckchat-claude-acp/src/agent.rs:1519
 
 ### Scenario: A turn Claude starts on its own is bracketed
 
@@ -513,7 +513,7 @@ starts on its own reach the host without being merged into the user's turns.
 - **AND** emits agent turn ended at that result
 
 > test: code
-> - crates/duckchat-claude-acp/src/agent.rs:1529
+> - crates/duckchat-claude-acp/src/agent.rs:1607
 
 ### Scenario: A prompt arriving during an agent turn waits for that turn
 
@@ -523,7 +523,7 @@ starts on its own reach the host without being merged into the user's turns.
 - **AND** the prompt's result is answered at the result of the prompt's own turn
 
 > test: code
-> - crates/duckchat-claude-acp/src/agent.rs:1561
+> - crates/duckchat-claude-acp/src/agent.rs:1639
 
 ### Scenario: AskUserQuestion during an agent turn is dismissed
 
@@ -533,7 +533,7 @@ starts on its own reach the host without being merged into the user's turns.
 - **AND** no parent choice is issued
 
 > test: code
-> - crates/duckchat-claude-acp/src/agent.rs:1610
+> - crates/duckchat-claude-acp/src/agent.rs:1688
 
 ### Scenario: Claude exiting while idle reports process end
 
@@ -543,4 +543,44 @@ starts on its own reach the host without being merged into the user's turns.
 - **AND** drops duplex heat
 
 > test: code
-> - crates/duckchat-claude-acp/src/agent.rs:1473
+> - crates/duckchat-claude-acp/src/agent.rs:1551
+
+## Requirement: Cancel
+
+A cancel stops Claude the way a user would — interrupt first, signals after — and always
+finishes within the agent stop budget, so the host's cancel grace is never what ends the
+work.
+
+> test: code
+
+### Scenario: A cancel notification during a prompt interrupts Claude and answers cancelled
+
+- **GIVEN** an in-flight Claude prompt with a running background task
+- **WHEN** the parent sends a `session/cancel` notification
+- **THEN** the agent sends Claude an interrupt
+- **AND** it emits a cancelled task update for that task before replying
+- **AND** the prompt is answered with stopReason `cancelled`
+- **AND** no `claude` process is left running
+
+> test: code
+> - crates/duckchat-claude-acp/src/agent.rs:1930
+
+### Scenario: Claude that ignores the interrupt is stopped by signals
+
+- **GIVEN** an in-flight Claude prompt whose `claude` process never answers an interrupt
+- **WHEN** the parent sends a `session/cancel` notification
+- **THEN** the prompt is answered with stopReason `cancelled` within the agent stop budget
+- **AND** the `claude` process is no longer running
+
+> test: code
+> - crates/duckchat-claude-acp/src/agent.rs:1965
+
+### Scenario: The parent closing stdin stops Claude
+
+- **GIVEN** an in-flight Claude prompt
+- **WHEN** the parent closes the agent's stdin
+- **THEN** the `claude` process is no longer running
+- **AND** the agent exits
+
+> test: code
+> - crates/duckchat-claude-acp/src/agent.rs:1991

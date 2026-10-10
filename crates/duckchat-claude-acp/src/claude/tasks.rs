@@ -1,5 +1,5 @@
 //! Background tasks Claude has started and not yet finished, so a respawn can
-//! report them as cancelled before it kills the process that owned them.
+//! report them as cancelled before it stops the process that owned them.
 
 use std::collections::HashMap;
 

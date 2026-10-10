@@ -96,8 +96,10 @@ impl AgentHandle {
         let _ = self.tx.send(AgentCommand::ClearSessionId);
     }
 
-    /// Cancel the in-flight main turn. Does not tear down the oneshot path.
-    /// Also completes any parked user choice as cancelled.
+    /// Cancel the in-flight main turn (or end idle main heat). Returns at once;
+    /// the turn's `TurnComplete` follows once the agent process has ended.
+    /// Does not tear down the oneshot path. Also completes any parked user
+    /// choice as cancelled.
     pub fn cancel(&self) {
         self.pending_choices.cancel_all();
         self.cancel.cancel();
@@ -437,6 +439,8 @@ mod tests {
         hang_first_oneshot: bool,
         /// Events the fake main runtime reports while no turn runs.
         idle_events: Arc<Mutex<Option<mpsc::UnboundedReceiver<AgentEvent>>>>,
+        /// When set, the main path is a real ACP runtime over this launch.
+        main_launch: Option<crate::acp::AgentLaunch>,
     }
 
     impl FakeProvider {
@@ -447,6 +451,7 @@ mod tests {
                 hang_released: Arc::new(AtomicBool::new(false)),
                 hang_first_oneshot: false,
                 idle_events: Arc::default(),
+                main_launch: None,
             }
         }
 
@@ -457,6 +462,7 @@ mod tests {
                 hang_released: Arc::new(AtomicBool::new(false)),
                 hang_first_oneshot: false,
                 idle_events: Arc::default(),
+                main_launch: None,
             }
         }
 
@@ -467,6 +473,7 @@ mod tests {
                 hang_released: Arc::new(AtomicBool::new(false)),
                 hang_first_oneshot: true,
                 idle_events: Arc::default(),
+                main_launch: None,
             }
         }
 
@@ -653,7 +660,10 @@ mod tests {
             Vec::new()
         }
 
-        fn open_main_runtime(&self, _working_dir: &Path) -> Box<dyn MainRuntime> {
+        fn open_main_runtime(&self, working_dir: &Path) -> Box<dyn MainRuntime> {
+            if let Some(launch) = &self.main_launch {
+                return Box::new(crate::acp::AcpMainRuntime::new(launch.clone(), working_dir));
+            }
             Box::new(FakeMainRuntime {
                 log: self.log.clone(),
                 hang_first_turn: self.hang_first_turn.clone(),
@@ -925,6 +935,116 @@ mod tests {
             .await
             .expect("oneshot after main cancel");
         assert!(!title.is_empty());
+        handle.shutdown();
+    }
+
+    /// ACP agent for the queued-send scenario. Each process logs its pid. The
+    /// first process hangs on its prompt, answers `session/cancel` slowly, and
+    /// lingers after stdin closes. A later process answers its prompt with
+    /// whether every earlier process was already gone when it started.
+    const QUEUED_SEND_AGENT_PY: &str = r#"
+import json, os, sys, time
+log = sys.argv[1]
+earlier = []
+if os.path.exists(log):
+    earlier = [int(l.split()[1]) for l in open(log) if l.startswith("spawn ")]
+def alive(pid):
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+prev_gone = not any(alive(p) for p in earlier)
+with open(log, "a") as f:
+    f.write(f"spawn {os.getpid()}\n")
+def send(m):
+    sys.stdout.write(json.dumps(m) + "\n")
+    sys.stdout.flush()
+pending = None
+for line in sys.stdin:
+    m = json.loads(line)
+    method, rid = m.get("method"), m.get("id")
+    if method == "initialize":
+        send({"jsonrpc": "2.0", "id": rid, "result": {"protocolVersion": 1}})
+    elif method in ("session/new", "session/load"):
+        send({"jsonrpc": "2.0", "id": rid, "result": {"sessionId": "s"}})
+    elif method == "session/prompt" and not earlier:
+        with open(log, "a") as f:
+            f.write("prompt\n")
+        pending = rid
+    elif method == "session/prompt":
+        send({"jsonrpc": "2.0", "method": "session/update", "params": {"update": {
+            "sessionUpdate": "agent_message_chunk",
+            "content": {"type": "text", "text": f"prev_gone={prev_gone}"}}}})
+        send({"jsonrpc": "2.0", "id": rid, "result": {"stopReason": "end_turn"}})
+    elif method == "session/cancel" and pending is not None:
+        time.sleep(0.3)
+        send({"jsonrpc": "2.0", "id": pending, "result": {"stopReason": "cancelled"}})
+        pending = None
+time.sleep(0.5)
+"#;
+
+    // @spec harness/warm-runtime Cancel and re-warm: A send queued behind a cancel runs on a fresh process
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_send_queued_behind_a_cancel_runs_on_a_fresh_process() {
+        let dir = tempfile::tempdir().unwrap();
+        let log_path = dir.path().join("agent.log");
+        let log_arg = log_path.clone();
+        let mut provider = FakeProvider::new(Arc::new(FakeLog::default()));
+        provider.main_launch = Some(crate::acp::AgentLaunch::new(move || {
+            let mut cmd = tokio::process::Command::new("python3");
+            cmd.arg("-c").arg(QUEUED_SEND_AGENT_PY).arg(&log_arg);
+            cmd
+        }));
+        let (tx, mut rx) = mpsc::channel(64);
+        let handle = spawn_worker(provider, dir.path().to_path_buf(), tx, None);
+
+        handle.send_prompt("long turn".into());
+        timeout(Duration::from_secs(5), async {
+            while !std::fs::read_to_string(&log_path).is_ok_and(|l| l.contains("prompt")) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("first turn reaches its prompt");
+        let first_pid: i32 = std::fs::read_to_string(&log_path)
+            .unwrap()
+            .lines()
+            .next()
+            .unwrap()["spawn ".len()..]
+            .parse()
+            .unwrap();
+
+        handle.cancel();
+        handle.send_prompt("queued".into());
+
+        drain_until_turn_complete(&mut rx).await;
+        // SAFETY: signal 0 only probes for existence.
+        assert_ne!(
+            unsafe { libc::kill(first_pid, 0) },
+            0,
+            "cancelled turn completed before its process ended"
+        );
+
+        let mut text = String::new();
+        while let Some(ev) = timeout(Duration::from_secs(5), rx.recv()).await.unwrap() {
+            match ev {
+                AgentEvent::ContentDelta { text: t } => text.push_str(&t),
+                AgentEvent::TurnComplete => break,
+                AgentEvent::Error(e) => panic!("queued send failed: {e}"),
+                _ => {}
+            }
+        }
+        assert_eq!(
+            text, "prev_gone=True",
+            "queued send ran beside the old process"
+        );
+        let spawns = std::fs::read_to_string(&log_path)
+            .unwrap()
+            .matches("spawn ")
+            .count();
+        assert_eq!(spawns, 2, "queued send starts a new main process");
         handle.shutdown();
     }
 

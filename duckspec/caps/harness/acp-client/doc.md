@@ -46,8 +46,17 @@ no catalog object is a normal model list with no expiry.
 `session/prompt` includes `effort` when the turn request has a level, and omits it
 otherwise. `reasoningEffort` remains the reasoning-mode field.
 
-Cancel kills the main agent child. The next turn may spawn again and still resume a
-conversation session id when one is supplied.
+Cancel asks before it forces:
+
+```
+cancel ─► session/cancel (notification) ─► drain ≤ cancel grace (updates still delivered)
+                                             │ prompt reply / grace expiry / EOF
+                                             ▼
+                                end: close stdin → wait ≤ cancel grace → sweep process group
+```
+
+Cancel always ends the main child, even after a clean reply. The next turn may spawn again
+and still resume a conversation session id when one is supplied.
 
 Mid-turn agent→client requests on the main path:
 
@@ -110,3 +119,23 @@ delivered right away. Agent→client requests that arrive while idle are complet
 host UI, the same way the oneshot path completes them. If the agent child exits without a
 cancel, the client reports process end, whether or not a turn was in progress. A JSON-RPC
 line that arrives in several pieces is always delivered whole.
+
+## Teardown
+
+Each agent child leads its own process group; the agent's backend CLI and that CLI's tool
+subprocesses inherit it, including processes later reparented after their parent died.
+Every way the client finishes with a child ends in a sweep of that group:
+
+```
+| Trigger                                   | Ending                                  |
+| ----------------------------------------- | --------------------------------------- |
+| Turn cancel                               | drain, then end                         |
+| Idle cancel, handle shutdown, turn failure| end                                     |
+| Oneshot timeout or error                  | end (stdin close, then group sweep)     |
+| Child exits on its own                    | immediate group sweep                   |
+| Client dropped without teardown           | synchronous group sweep                 |
+```
+
+`end` closes the child's stdin, waits up to the cancel grace for it to exit, then kills
+the group. A process that deliberately leaves the group (`setsid`) is outside this
+guarantee; owned agents stop their CLI gracefully so it can clean up such work itself.
