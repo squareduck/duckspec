@@ -22,7 +22,7 @@ Thinking, Activity, User, and System segments SHALL NOT receive this band.
 - **AND** every earlier Answer is not a band target
 
 > test: code
-> - crates/duckboard/src/widget/agent_chat.rs:3633
+> - crates/duckboard/src/widget/agent_chat.rs:3685
 
 ### Scenario: Empty latest Answer is not a band target
 
@@ -33,7 +33,7 @@ Thinking, Activity, User, and System segments SHALL NOT receive this band.
 - **AND** the latest non-empty Answer is the band target
 
 > test: code
-> - crates/duckboard/src/widget/agent_chat.rs:3653
+> - crates/duckboard/src/widget/agent_chat.rs:3705
 
 ## Requirement: Answer reply anchors
 
@@ -59,7 +59,7 @@ SHALL yield no target. Navigation SHALL NOT wrap.
 - **AND** no Thinking, Activity, or User segment is an anchor
 
 > test: code
-> - crates/duckboard/src/widget/agent_chat.rs:3682
+> - crates/duckboard/src/widget/agent_chat.rs:3734
 
 ### Scenario: Prev and next step to adjacent Answer anchors
 
@@ -70,7 +70,7 @@ SHALL yield no target. Navigation SHALL NOT wrap.
 - **AND** next is the Answer immediately after the current one
 
 > test: code
-> - crates/duckboard/src/widget/agent_chat.rs:3703
+> - crates/duckboard/src/widget/agent_chat.rs:3755
 
 ### Scenario: Prev at first and next at last yield no target
 
@@ -84,7 +84,7 @@ SHALL yield no target. Navigation SHALL NOT wrap.
 - **AND** there is no next target
 
 > test: code
-> - crates/duckboard/src/widget/agent_chat.rs:3728
+> - crates/duckboard/src/widget/agent_chat.rs:3780
 
 ## Requirement: Viewport current for reply jumps
 
@@ -104,7 +104,7 @@ SHALL be no current Answer.
 - **THEN** the current Answer is the last Answer anchor
 
 > test: code
-> - crates/duckboard/src/widget/agent_chat.rs:3749
+> - crates/duckboard/src/widget/agent_chat.rs:3801
 
 ### Scenario: Scroll offset selects the Answer at or above the viewport top
 
@@ -115,7 +115,7 @@ SHALL be no current Answer.
 - **THEN** the current Answer is the last Answer whose top is at or above the viewport top
 
 > test: code
-> - crates/duckboard/src/widget/agent_chat.rs:3764
+> - crates/duckboard/src/widget/agent_chat.rs:3816
 
 ## Requirement: History end jumps
 
@@ -152,7 +152,7 @@ NOT re-align to the current Answer; it SHALL always use the next Answer anchor r
 - **THEN** the target is the current Answer
 
 > test: code
-> - crates/duckboard/src/widget/agent_chat.rs:3783
+> - crates/duckboard/src/widget/agent_chat.rs:3835
 
 ### Scenario: At current top previous targets prior Answer
 
@@ -163,7 +163,7 @@ NOT re-align to the current Answer; it SHALL always use the next Answer anchor r
 - **THEN** the target is the Answer immediately before the current one
 
 > test: code
-> - crates/duckboard/src/widget/agent_chat.rs:3801
+> - crates/duckboard/src/widget/agent_chat.rs:3853
 
 ### Scenario: Next ignores re-align when below current top
 
@@ -174,4 +174,4 @@ NOT re-align to the current Answer; it SHALL always use the next Answer anchor r
 - **THEN** the target is the Answer immediately after the current one
 
 > test: code
-> - crates/duckboard/src/widget/agent_chat.rs:3819
+> - crates/duckboard/src/widget/agent_chat.rs:3871

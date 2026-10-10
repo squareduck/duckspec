@@ -1,6 +1,6 @@
 //! Shared interaction state — terminal + agent chat — used by Change, Caps, and Codex areas.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use iced::Element;
@@ -562,7 +562,9 @@ impl AgentSession {
             self.inherited_next_actions = None;
         }
         let bootstrap = self.lifecycle_bootstrap();
-        let last_assistant = if session_empty {
+        // An open agent turn is about to replace the latest answer: nothing
+        // to offer until it ends.
+        let last_assistant = if session_empty || self.session.notice_open() {
             None
         } else {
             crate::default_prompts::last_assistant_and_user(&self.session).map(|(a, _)| a)
@@ -1271,7 +1273,7 @@ mod tests {
         assert_eq!(anchors(&session).len(), 1);
     }
 
-    /// @spec chat/background-tasks Agent notices: An agent turn is stored as one notice linked to its task
+    /// @spec chat/background-tasks Agent turns: An agent turn is stored as one notice linked to its task
     #[test]
     fn an_agent_turn_is_stored_as_one_notice_linked_to_its_task() {
         use crate::chat_store::NoticeState;
@@ -1321,7 +1323,7 @@ mod tests {
         assert!(!session.notice_open());
     }
 
-    /// @spec chat/background-tasks Agent notices: A send during an agent turn keeps the notice and the new turn apart
+    /// @spec chat/background-tasks Agent turns: A send during an agent turn keeps the notice and the new turn apart
     #[test]
     fn a_send_during_an_agent_turn_keeps_the_notice_and_the_new_turn_apart() {
         // GIVEN an agent turn in progress.
@@ -1356,6 +1358,219 @@ mod tests {
                 .iter()
                 .any(|m| m.notice)
         );
+    }
+
+    /// Message index of the latest agent turn's `NoticeStart`.
+    fn latest_notice_start(session: &ChatSession) -> usize {
+        session
+            .messages
+            .iter()
+            .rposition(|m| {
+                m.content
+                    .iter()
+                    .any(|b| matches!(b, ContentBlock::NoticeStart { .. }))
+            })
+            .expect("an agent turn")
+    }
+
+    /// @spec chat/background-tasks Agent turn answer: The last agent turn of a run is promoted until another follows
+    #[test]
+    fn the_last_agent_turn_of_a_run_is_promoted_until_another_follows() {
+        // GIVEN a completed user turn.
+        let mut session = ChatSession::new("t".into());
+        begin_user_turn(&mut session, "/ds-review".into());
+        apply_answer_content_delta(&mut session, "Agents are running.");
+        flush_all_pending(&mut session);
+        session.is_streaming = false;
+
+        // WHEN two agent turns start and end in sequence, followed by a user
+        // message.
+        apply_agent_turn_started(&mut session);
+        let first = latest_notice_start(&session);
+        apply_answer_content_delta(&mut session, "Agent 1 of 2 is done.");
+        // THEN the first agent turn is promoted until the second one starts.
+        assert!(promoted_agent_turns(&session).contains(&first));
+        assert!(agent_turn_promoted(&session));
+        apply_agent_turn_ended(&mut session);
+        assert!(promoted_agent_turns(&session).contains(&first));
+
+        apply_agent_turn_started(&mut session);
+        let second = latest_notice_start(&session);
+        // AND not after; AND the second agent turn is promoted from its start.
+        assert_eq!(promoted_agent_turns(&session), HashSet::from([second]));
+        apply_answer_content_delta(&mut session, "Here is the review.");
+        apply_agent_turn_ended(&mut session);
+        assert_eq!(promoted_agent_turns(&session), HashSet::from([second]));
+
+        // AND the second agent turn stays promoted after the user message.
+        begin_user_turn(&mut session, "Let's take finding 1.".into());
+        apply_answer_content_delta(&mut session, "Finding 1 first.");
+        flush_all_pending(&mut session);
+        session.is_streaming = false;
+        assert_eq!(promoted_agent_turns(&session), HashSet::from([second]));
+    }
+
+    /// @spec chat/background-tasks Agent turn answer: An agent turn the user sent into is not promoted
+    #[test]
+    fn an_agent_turn_the_user_sent_into_is_not_promoted() {
+        // GIVEN an agent turn in progress.
+        let mut session = ChatSession::new("t".into());
+        apply_agent_turn_started(&mut session);
+        apply_answer_content_delta(&mut session, "Task done; ");
+
+        // WHEN the user sends a message, agent turn content keeps arriving,
+        // and the agent turn ends.
+        begin_user_turn(&mut session, "thanks, next?".into());
+        // THEN the agent turn is not promoted while it is open.
+        assert!(!agent_turn_promoted(&session));
+        apply_answer_content_delta(&mut session, "checking results.");
+        assert!(!agent_turn_promoted(&session));
+        apply_agent_turn_ended(&mut session);
+        apply_answer_content_delta(&mut session, "Next is the docs.");
+        flush_all_pending(&mut session);
+        session.is_streaming = false;
+
+        // AND it is not promoted after it ends.
+        assert!(!agent_turn_promoted(&session));
+        assert!(promoted_agent_turns(&session).is_empty());
+    }
+
+    /// Answer text ending in a `next` meta card with the given send tokens.
+    fn answer_with_next(prose: &str, sends: &[&str]) -> String {
+        let mut text = format!("{prose}\n\n> **next**\n>\n");
+        for send in sends {
+            text.push_str(&format!("> `{send}`\n"));
+        }
+        text
+    }
+
+    fn next_sends(ax: &AgentSession) -> Vec<String> {
+        ax.next_actions.iter().map(|a| a.send.clone()).collect()
+    }
+
+    /// A change session with a live agent handle whose user turn ended in
+    /// an answer carrying a `next` meta card.
+    fn session_after_answer_with_next() -> AgentSession {
+        let (events, _events_rx) = tokio::sync::mpsc::channel(8);
+        let handle = duckchat::spawn_worker(
+            ShutdownCountingProvider(Default::default()),
+            std::env::temp_dir(),
+            events,
+            None,
+        );
+        let mut ax = AgentSession::new("change-1".to_string(), ScopeKind::Change);
+        ax.agent_handle = Some(handle);
+        begin_user_turn(&mut ax.session, "/ds-review".into());
+        apply_answer_content_delta(
+            &mut ax.session,
+            &answer_with_next("Agents are running.", &["/ds-status"]),
+        );
+        flush_all_pending(&mut ax.session);
+        ax.session.is_streaming = false;
+        post_turn_follow_ups(&mut ax, true, false);
+        assert_eq!(next_sends(&ax), ["/ds-status"]);
+        ax
+    }
+
+    /// @spec chat/default-prompts Next-action list: An open agent turn yields an empty list
+    #[tokio::test]
+    async fn an_open_agent_turn_yields_an_empty_list() {
+        // GIVEN a session whose last answer has a trailing `next` meta card,
+        // AND an agent turn that is open.
+        let mut ax = session_after_answer_with_next();
+        apply_agent_turn_started(&mut ax.session);
+        assert!(ax.session.notice_open());
+
+        // WHEN the next-action list is built.
+        ax.refresh_next_actions(false);
+
+        // THEN the list is empty.
+        assert!(ax.next_actions.is_empty());
+    }
+
+    /// @spec chat/background-tasks Agent turn follow-ups: A promoted agent turn's end refreshes next actions and reply suggestions
+    #[tokio::test]
+    async fn a_promoted_agent_turns_end_refreshes_next_actions_and_reply_suggestions() {
+        // GIVEN a session whose latest answer ends with a `next` meta card
+        // whose actions fill the next-action list.
+        let mut ax = session_after_answer_with_next();
+        ax.agent_default_prompts = vec!["stale suggestion".into()];
+
+        // WHEN an agent turn starts and then ends promoted with its own
+        // `next` meta card.
+        agent_turn_started(&mut ax, true);
+        // THEN the next-action list and the reply suggestions are cleared
+        // while the agent turn is open.
+        assert!(ax.next_actions.is_empty());
+        assert!(ax.agent_default_prompts.is_empty());
+        apply_answer_content_delta(
+            &mut ax.session,
+            &answer_with_next(
+                "The review has 3 findings.",
+                &["confirm review", "/ds-step"],
+            ),
+        );
+        ax.refresh_next_actions(false);
+        assert!(ax.next_actions.is_empty());
+        let reply = agent_turn_ended(&mut ax, true);
+        assert!(agent_turn_promoted(&ax.session));
+
+        // AND after it ends, the next-action list is that card's actions with
+        // the first one active.
+        assert_eq!(next_sends(&ax), ["confirm review", "/ds-step"]);
+        assert_eq!(ax.next_action_idx, 0);
+        // AND a reply-suggestion oneshot follows the same gating as after a
+        // completed user turn: a non-empty next-action list skips it.
+        assert!(reply.is_none());
+        assert!(!ax.default_prompts_pending);
+
+        // The same end without a card is eligible, so the oneshot starts.
+        agent_turn_started(&mut ax, true);
+        apply_answer_content_delta(&mut ax.session, "Nothing else to report.");
+        let reply = agent_turn_ended(&mut ax, true).expect("reply oneshot");
+        assert!(ax.next_actions.is_empty());
+        assert!(ax.default_prompts_pending);
+        assert_eq!(reply.1, "Nothing else to report.");
+        assert_eq!(reply.3, ax.default_prompts_gen);
+    }
+
+    /// @spec chat/background-tasks Agent turn follow-ups: An interrupted agent turn's end leaves the follow-ups to the user's turn
+    #[tokio::test]
+    async fn an_interrupted_agent_turns_end_leaves_the_follow_ups_to_the_users_turn() {
+        // GIVEN an agent turn the user sent into.
+        let mut ax = session_after_answer_with_next();
+        agent_turn_started(&mut ax, true);
+        apply_answer_content_delta(&mut ax.session, "Task done; ");
+        begin_user_turn(&mut ax.session, "thanks, next?".into());
+        apply_answer_content_delta(
+            &mut ax.session,
+            &answer_with_next("checking results.", &["confirm review"]),
+        );
+
+        // WHEN the agent turn ends.
+        let reply = agent_turn_ended(&mut ax, true);
+
+        // THEN the next-action list is not rebuilt.
+        assert!(!agent_turn_promoted(&ax.session));
+        assert!(ax.next_actions.is_empty());
+        // AND no reply-suggestion oneshot starts.
+        assert!(reply.is_none());
+        assert!(!ax.default_prompts_pending);
+
+        // An agent turn the user sent into after its last content is promoted
+        // once it ends, but the user's turn still owns the follow-ups.
+        let mut ax = session_after_answer_with_next();
+        agent_turn_started(&mut ax, true);
+        apply_answer_content_delta(
+            &mut ax.session,
+            &answer_with_next("The review has 3 findings.", &["confirm review"]),
+        );
+        begin_user_turn(&mut ax.session, "thanks, next?".into());
+        let reply = agent_turn_ended(&mut ax, true);
+        assert!(agent_turn_promoted(&ax.session));
+        assert!(ax.next_actions.is_empty());
+        assert!(reply.is_none());
+        assert!(!ax.default_prompts_pending);
     }
 
     /// @spec chat/cancel-resync Draft capture on cancellation: Notice text is never captured
@@ -4594,6 +4809,73 @@ pub fn apply_task_update(session: &mut ChatSession, update: &duckchat::event::Ta
     session.upsert_task(update)
 }
 
+/// Message indices of `NoticeStart` blocks whose agent turn is promoted to
+/// the answer: the last agent turn before the next user message (or now),
+/// unless the user sent into it. Decided from stored order alone.
+pub fn promoted_agent_turns(session: &ChatSession) -> HashSet<usize> {
+    use crate::chat_store::{NoticeState, Role};
+
+    struct Candidate {
+        start: usize,
+        state: NoticeState,
+        user_after: bool,
+    }
+
+    let mut promoted = HashSet::new();
+    let mut candidate: Option<Candidate> = None;
+    for (i, msg) in session.messages.iter().enumerate() {
+        if let Some(state) = notice_start_state(msg) {
+            // A later agent turn ends the previous one's claim unless a user
+            // message closed that run first.
+            if let Some(prev) = candidate.take()
+                && prev.user_after
+            {
+                promoted.insert(prev.start);
+            }
+            candidate = Some(Candidate {
+                start: i,
+                state,
+                user_after: false,
+            });
+            continue;
+        }
+        let Some(c) = candidate.as_mut() else {
+            continue;
+        };
+        if msg.role == Role::User {
+            c.user_after = true;
+        } else if c.user_after && msg.notice {
+            // Agent turn content after the user's message: the user sent
+            // into this turn.
+            candidate = None;
+        }
+    }
+    if let Some(c) = candidate
+        && !(c.user_after && c.state == NoticeState::Open)
+    {
+        promoted.insert(c.start);
+    }
+    promoted
+}
+
+/// Whether the latest agent turn is promoted.
+pub fn agent_turn_promoted(session: &ChatSession) -> bool {
+    session
+        .messages
+        .iter()
+        .rposition(|m| notice_start_state(m).is_some())
+        .is_some_and(|i| promoted_agent_turns(session).contains(&i))
+}
+
+fn notice_start_state(
+    msg: &crate::chat_store::ChatMessage,
+) -> Option<crate::chat_store::NoticeState> {
+    msg.content.iter().find_map(|block| match block {
+        ContentBlock::NoticeStart { state, .. } => Some(*state),
+        _ => None,
+    })
+}
+
 /// The harness started a turn on its own: content from here to
 /// [`apply_agent_turn_ended`] is a notice.
 pub fn apply_agent_turn_started(session: &mut ChatSession) {
@@ -4647,6 +4929,65 @@ fn cancel_all(ax: &mut AgentSession, highlighter: &SyntaxHighlighter) {
 pub fn apply_agent_turn_ended(session: &mut ChatSession) {
     flush_all_pending(session);
     session.end_notice(crate::chat_store::NoticeState::Closed);
+}
+
+/// What a reply-suggestion oneshot runs with: the handle, the assistant and
+/// user text it reads, and its generation.
+pub type ReplyOneshotInput = (AgentHandle, String, Option<String>, u64);
+
+/// An agent turn started. The previous answer's next actions and reply
+/// suggestions no longer belong to the latest answer.
+pub fn agent_turn_started(ax: &mut AgentSession, agent_input_hints: bool) {
+    apply_agent_turn_started(&mut ax.session);
+    ax.clear_agent_default_prompts();
+    ax.refresh_next_actions(false);
+    sync_oneshot_chips(ax, agent_input_hints);
+}
+
+/// An agent turn ended. A promoted turn answers the user, so it gets the
+/// same follow-ups as a completed user turn; an interrupted one, or one that
+/// ends while the user's turn streams, leaves them to the user's turn.
+/// Returns the reply oneshot to start, if any.
+pub fn agent_turn_ended(
+    ax: &mut AgentSession,
+    agent_input_hints: bool,
+) -> Option<ReplyOneshotInput> {
+    apply_agent_turn_ended(&mut ax.session);
+    // A promoted turn ending mid user turn is one the user sent into with
+    // nothing after the send; that turn's `TurnComplete` runs the follow-ups.
+    if ax.session.is_streaming || !agent_turn_promoted(&ax.session) {
+        return None;
+    }
+    post_turn_follow_ups(ax, agent_input_hints, false)
+}
+
+/// Follow-ups when a turn that answers the user ends: next actions rebuilt
+/// from the new answer with the first one active, and a reply-suggestion
+/// oneshot when eligible. Returns the oneshot to start, if any.
+pub fn post_turn_follow_ups(
+    ax: &mut AgentSession,
+    agent_input_hints: bool,
+    was_priming: bool,
+) -> Option<ReplyOneshotInput> {
+    ax.refresh_next_actions(true);
+    let mut reply = None;
+    // Gated by agent input hints and an empty next-action list (skip the
+    // model when the ghost wins).
+    if let Some((assistant, user)) = crate::default_prompts::last_assistant_and_user(&ax.session)
+        && crate::default_prompts::should_begin_reply_oneshot(
+            agent_input_hints,
+            was_priming,
+            !assistant.trim().is_empty(),
+            ax.next_actions.is_empty(),
+        )
+        && let Some(handle) = ax.agent_handle.clone()
+    {
+        ax.begin_default_prompts_oneshot();
+        reply = Some((handle, assistant, user, ax.default_prompts_gen));
+    }
+    // Shell empty until the oneshot settles (or clear if ineligible).
+    sync_oneshot_chips(ax, agent_input_hints);
+    reply
 }
 
 /// Add the user's message and start streaming their turn. Sending during an

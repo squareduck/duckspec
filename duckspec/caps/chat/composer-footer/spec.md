@@ -24,7 +24,7 @@ the effective harness, or when no agent session id is stored.
 - **THEN** the resend-history hint is shown
 
 > test: code
-> - crates/duckboard/src/widget/agent_chat.rs:2757
+> - crates/duckboard/src/widget/agent_chat.rs:2809
 
 ### Scenario: Hint hidden when stored session is resumable
 
@@ -34,7 +34,7 @@ the effective harness, or when no agent session id is stored.
 - **THEN** the resend-history hint is not shown
 
 > test: code
-> - crates/duckboard/src/widget/agent_chat.rs:2774
+> - crates/duckboard/src/widget/agent_chat.rs:2826
 
 ### Scenario: Hint hidden when transcript is empty
 
@@ -43,7 +43,7 @@ the effective harness, or when no agent session id is stored.
 - **THEN** the resend-history hint is not shown
 
 > test: code
-> - crates/duckboard/src/widget/agent_chat.rs:2791
+> - crates/duckboard/src/widget/agent_chat.rs:2843
 
 ### Scenario: Hint hidden when no stored agent session id
 
@@ -53,7 +53,7 @@ the effective harness, or when no agent session id is stored.
 - **THEN** the resend-history hint is not shown
 
 > test: code
-> - crates/duckboard/src/widget/agent_chat.rs:2807
+> - crates/duckboard/src/widget/agent_chat.rs:2859
 
 ## Requirement: Progressive usage readout
 
@@ -72,7 +72,7 @@ least 75%, the readout SHALL include used tokens, the window max, and the percen
 - **AND** the readout does not include absolute used or max token counts
 
 > test: code
-> - crates/duckboard/src/widget/agent_chat.rs:2823
+> - crates/duckboard/src/widget/agent_chat.rs:2875
 
 ### Scenario: Hot fill shows used, max, and percentage
 
@@ -82,7 +82,7 @@ least 75%, the readout SHALL include used tokens, the window max, and the percen
 - **THEN** the readout includes used tokens, the window max, and the fill percentage
 
 > test: code
-> - crates/duckboard/src/widget/agent_chat.rs:2837
+> - crates/duckboard/src/widget/agent_chat.rs:2889
 
 ## Requirement: Short closed model label
 
@@ -99,7 +99,7 @@ prefix.
 - **AND** the label does not include a harness prefix
 
 > test: code
-> - crates/duckboard/src/widget/agent_chat.rs:2849
+> - crates/duckboard/src/widget/agent_chat.rs:2901
 
 ## Requirement: Missing closed model label
 
@@ -115,7 +115,7 @@ show the label `Missing` instead of a model display name.
 - **THEN** the label is `Missing`
 
 > test: code
-> - crates/duckboard/src/widget/agent_chat.rs:2870
+> - crates/duckboard/src/widget/agent_chat.rs:2922
 
 ## Requirement: Effort control
 
@@ -140,7 +140,7 @@ main send uses.
 - **AND** the Missing model and the row with no effort scale show no effort control
 
 > test: code
-> - crates/duckboard/src/widget/agent_chat.rs:2885
+> - crates/duckboard/src/widget/agent_chat.rs:2937
 
 ### Scenario: A pin keeps the level the chat chose
 
@@ -156,7 +156,7 @@ main send uses.
 - **AND** the pin remains that chosen level after the catalog default changes
 
 > test: code
-> - crates/duckboard/src/widget/agent_chat.rs:2917
+> - crates/duckboard/src/widget/agent_chat.rs:2969
 
 ### Scenario: Effort pin follows the preferred model when defaults are stamped
 
@@ -179,7 +179,7 @@ main send uses.
   hidden
 
 > test: code
-> - crates/duckboard/src/widget/agent_chat.rs:2945
+> - crates/duckboard/src/widget/agent_chat.rs:2997
 
 ### Scenario: Effort labels and menu follow the row's scale
 
@@ -191,7 +191,7 @@ main send uses.
 - **AND** the menu has no Default row
 
 > test: code
-> - crates/duckboard/src/widget/agent_chat.rs:2992
+> - crates/duckboard/src/widget/agent_chat.rs:3044
 
 ### Scenario: A main send uses the resolved effort level
 
@@ -204,4 +204,4 @@ main send uses.
 - **AND** the row with no effort scale sends no effort
 
 > test: code
-> - crates/duckboard/src/widget/agent_chat.rs:3017
+> - crates/duckboard/src/widget/agent_chat.rs:3069

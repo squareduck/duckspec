@@ -1,12 +1,11 @@
 # Chat transcript
 
-Build a harness-neutral transcript of Thinking, Activity, and Answer segments from stored
-content and live stream buffers — with id-paired tool groups and settled collapse defaults
-so the answer stays primary.
+Build a harness-neutral transcript of Thinking, Activity, Answer, Task, Notice, and
+agent-turn marker segments from stored content and live stream buffers, with id-paired
+tool groups and settled collapse defaults so the answer stays primary.
 
-Build a harness-neutral transcript of Thinking, Activity, Answer, Task, and Notice
-segments from stored content and live stream buffers — with id-paired tool groups and
-settled collapse defaults so the answer stays primary.
+Agent turns render as one collapsed Notice each, except the promoted agent turn, which
+renders as an ordinary turn behind a one-line agent-turn marker.
 
 ## Requirement: Segment construction
 
@@ -25,7 +24,7 @@ contiguous content of one kind coalesces and a kind switch opens a new segment.
 - **AND** the reasoning body is not part of the Answer segment
 
 > test: code
-> - crates/duckboard/src/widget/agent_chat.rs:3284
+> - crates/duckboard/src/widget/agent_chat.rs:3336
 
 ### Scenario: Contiguous tools yield one Activity with multiple rows
 
@@ -39,7 +38,7 @@ contiguous content of one kind coalesces and a kind switch opens a new segment.
 - **AND** the segment has one row per tool call
 
 > test: code
-> - crates/duckboard/src/widget/agent_chat.rs:3317
+> - crates/duckboard/src/widget/agent_chat.rs:3369
 
 ### Scenario: Thought, tools, thought, answer yields four segments in order
 
@@ -51,7 +50,7 @@ contiguous content of one kind coalesces and a kind switch opens a new segment.
 - **THEN** the segments are Thinking, Activity, Thinking, Answer in that order
 
 > test: code
-> - crates/duckboard/src/widget/agent_chat.rs:3344
+> - crates/duckboard/src/widget/agent_chat.rs:3396
 
 ### Scenario: Live pending reasoning appears on an open Thinking segment
 
@@ -63,7 +62,7 @@ contiguous content of one kind coalesces and a kind switch opens a new segment.
 - **THEN** a live Thinking segment includes that pending reasoning text
 
 > test: code
-> - crates/duckboard/src/widget/agent_chat.rs:3374
+> - crates/duckboard/src/widget/agent_chat.rs:3426
 
 ### Scenario: Live reasoning with an open answer draft yields Thinking then one Answer
 
@@ -77,7 +76,7 @@ contiguous content of one kind coalesces and a kind switch opens a new segment.
 - **AND** there is exactly one Answer segment for that open draft
 
 > test: code
-> - crates/duckboard/src/widget/agent_chat.rs:3397
+> - crates/duckboard/src/widget/agent_chat.rs:3449
 
 ### Scenario: A task anchor yields a Task segment showing the task's current state
 
@@ -93,24 +92,48 @@ contiguous content of one kind coalesces and a kind switch opens a new segment.
 - **AND** the segment stays at the same position
 
 > test: code
-> - crates/duckboard/src/widget/agent_chat.rs:3941
+> - crates/duckboard/src/widget/agent_chat.rs:3993
 
-### Scenario: Notice content yields one Notice segment, never an Answer
+### Scenario: A non-promoted agent turn yields one Notice segment
 
-- **GIVEN** a session holding a notice with text and tool content, followed by a user turn
-  with an answer
+- **GIVEN** a session holding an agent turn with text and tool content
+
+- **AND** a later agent turn, followed by a user turn with an answer
 
 - **WHEN** the transcript segments are built
 
-- **THEN** the notice content forms a single Notice segment carrying the notice's task
+- **THEN** the first agent turn's content forms a single Notice segment carrying its task
   link
 
-- **AND** no Answer segment is built from the notice content
+- **AND** no Answer segment is built from that content
 
 - **AND** the following user turn yields its own segments
 
 > test: code
-> - crates/duckboard/src/widget/agent_chat.rs:4000
+> - crates/duckboard/src/widget/agent_chat.rs:4062
+
+### Scenario: A promoted agent turn yields a marker then ordinary segments
+
+- **GIVEN** a user turn ending in an Answer
+- **AND** a following promoted agent turn with reasoning, tool, and text content
+- **WHEN** the transcript segments are built
+- **THEN** the agent turn yields an agent-turn marker carrying its task link
+- **AND** the marker is followed by Thinking, Activity, and Answer segments in order
+- **AND** the agent turn's Answer is a separate segment from the user turn's Answer
+
+> test: code
+> - crates/duckboard/src/widget/agent_chat.rs:4140
+
+### Scenario: An open promoted agent turn streams as a live Answer
+
+- **GIVEN** no user turn streaming
+- **AND** an open promoted agent turn with pending reasoning and pending text
+- **WHEN** the transcript segments are built
+- **THEN** the segments end in a Thinking segment then one live Answer segment
+- **AND** the live Answer holds the pending text
+
+> test: code
+> - crates/duckboard/src/widget/agent_chat.rs:4203
 
 ## Requirement: Activity pairing
 
@@ -129,7 +152,7 @@ generic "done" placeholder alone.
 - **AND** the row carries the tool summary and the result body
 
 > test: code
-> - crates/duckboard/src/widget/agent_chat.rs:3433
+> - crates/duckboard/src/widget/agent_chat.rs:3485
 
 ### Scenario: Non-adjacent use and result still pair by id
 
@@ -145,7 +168,7 @@ generic "done" placeholder alone.
 - **AND** no row is labeled only as a generic done placeholder
 
 > test: code
-> - crates/duckboard/src/widget/agent_chat.rs:3456
+> - crates/duckboard/src/widget/agent_chat.rs:3508
 
 ### Scenario: Orphan result is a named done row
 
@@ -155,7 +178,7 @@ generic "done" placeholder alone.
 - **AND** the row is not labeled only as a generic done placeholder
 
 > test: code
-> - crates/duckboard/src/widget/agent_chat.rs:3488
+> - crates/duckboard/src/widget/agent_chat.rs:3540
 
 ## Requirement: Collapse defaults
 
@@ -169,7 +192,7 @@ user has toggled them.
 - **THEN** the Thinking segment is collapsed
 
 > test: code
-> - crates/duckboard/src/widget/agent_chat.rs:3866
+> - crates/duckboard/src/widget/agent_chat.rs:3918
 
 ### Scenario: User-expanded Thinking is not auto-collapsed
 
@@ -178,7 +201,7 @@ user has toggled them.
 - **THEN** the Thinking segment remains expanded
 
 > test: code
-> - crates/duckboard/src/widget/agent_chat.rs:4147
+> - crates/duckboard/src/widget/agent_chat.rs:4314
 
 ### Scenario: Settled Activity starts collapsed
 
@@ -187,7 +210,7 @@ user has toggled them.
 - **THEN** the Activity segment is collapsed
 
 > test: code
-> - crates/duckboard/src/widget/agent_chat.rs:4188
+> - crates/duckboard/src/widget/agent_chat.rs:4355
 
 ### Scenario: A Notice segment starts collapsed
 
@@ -196,7 +219,7 @@ user has toggled them.
 - **THEN** the Notice segment is collapsed
 
 > test: code
-> - crates/duckboard/src/widget/agent_chat.rs:4073
+> - crates/duckboard/src/widget/agent_chat.rs:4238
 
 ## Requirement: Segment presentation
 
@@ -215,7 +238,7 @@ expand only, with no nested per-tool expand state.
 - **AND** the label does not include a duration
 
 > test: code
-> - crates/duckboard/src/widget/agent_chat.rs:3510
+> - crates/duckboard/src/widget/agent_chat.rs:3562
 
 ### Scenario: Activity collapsed label includes count and sample names
 
@@ -225,7 +248,7 @@ expand only, with no nested per-tool expand state.
 - **AND** the label includes sample tool names from the rows
 
 > test: code
-> - crates/duckboard/src/widget/agent_chat.rs:3539
+> - crates/duckboard/src/widget/agent_chat.rs:3591
 
 ### Scenario: Expanded activity exposes status, summary, and truncated output
 
@@ -241,7 +264,7 @@ expand only, with no nested per-tool expand state.
 - **AND** no separate per-tool expand state is required to show that truncated output
 
 > test: code
-> - crates/duckboard/src/widget/agent_chat.rs:3571
+> - crates/duckboard/src/widget/agent_chat.rs:3623
 
 ## Requirement: Meta-card line background
 
@@ -314,4 +337,4 @@ Activity rows under ordinary segment construction.
 - **AND** the Activity segment includes a row for the ordinary tool
 
 > test: code
-> - crates/duckboard/src/widget/agent_chat.rs:3208
+> - crates/duckboard/src/widget/agent_chat.rs:3260

@@ -241,7 +241,7 @@ input hints setting.
 - **THEN** the list is exactly that single lifecycle option in empty-send form
 
 > test: code
-> - crates/duckboard/src/area/interaction.rs:969
+> - crates/duckboard/src/area/interaction.rs:971
 
 ### Scenario: Oneshot launch is skipped when the next-action list is non-empty
 
@@ -265,10 +265,11 @@ transcript is empty and neither a non-empty inherited list nor a first lifecycle
 present, the list SHALL be empty. When the session transcript is non-empty, the list SHALL
 be exactly the trailing next actions extracted from the last non-priming assistant message
 (via chat meta-card recognition); if that message has no trailing `next` meta card, the
-list SHALL be empty. A non-empty transcript SHALL NOT use an inherited next-action list.
-Settled oneshot suggestion strings SHALL NOT be appended, merged, or substituted into the
-next-action list. Disk lifecycle options beyond the empty-session bootstrap SHALL NOT fill
-the list after the first turn.
+list SHALL be empty. While an agent turn is open, the list SHALL be empty regardless of
+the last assistant message. A non-empty transcript SHALL NOT use an inherited next-action
+list. Settled oneshot suggestion strings SHALL NOT be appended, merged, or substituted
+into the next-action list. Disk lifecycle options beyond the empty-session bootstrap SHALL
+NOT fill the list after the first turn.
 
 For an empty exploration session, the first lifecycle option SHALL be the explore stage
 command. For an empty change session, the first lifecycle option SHALL be the first option
@@ -341,7 +342,7 @@ bootstrap.
 - **THEN** the list is exactly the explore stage command in empty-send form
 
 > test: code
-> - crates/duckboard/src/area/interaction.rs:846
+> - crates/duckboard/src/area/interaction.rs:848
 
 ### Scenario: Empty change session with unfinished steps seeds apply
 
@@ -351,7 +352,7 @@ bootstrap.
 - **THEN** the list is exactly the apply stage command in empty-send form
 
 > test: code
-> - crates/duckboard/src/area/interaction.rs:859
+> - crates/duckboard/src/area/interaction.rs:861
 
 ### Scenario: Empty session with inherited next actions uses inherited list
 
@@ -392,6 +393,16 @@ bootstrap.
 
 > test: code
 > - crates/duckboard/src/default_prompts.rs:347
+
+### Scenario: An open agent turn yields an empty list
+
+- **GIVEN** a session whose last answer has a trailing `next` meta card
+- **AND** an agent turn that is open
+- **WHEN** the next-action list is built
+- **THEN** the list is empty
+
+> test: code
+> - crates/duckboard/src/area/interaction.rs:1475
 
 ## Requirement: Next-action empty-input send and cycle
 
@@ -546,7 +557,7 @@ path.
 - **AND** the new session transcript is empty
 
 > test: code
-> - crates/duckboard/src/area/interaction.rs:880
+> - crates/duckboard/src/area/interaction.rs:882
 
 ### Scenario: New change session with empty donor keeps bootstrap behavior
 
@@ -557,7 +568,7 @@ path.
 - **THEN** the new session's next-action list is exactly that single lifecycle option
 
 > test: code
-> - crates/duckboard/src/area/interaction.rs:909
+> - crates/duckboard/src/area/interaction.rs:911
 
 ### Scenario: Inherited list starts at first action
 
@@ -568,4 +579,4 @@ path.
 - **THEN** empty submit on the new session sends the first inherited send token
 
 > test: code
-> - crates/duckboard/src/area/interaction.rs:935
+> - crates/duckboard/src/area/interaction.rs:937

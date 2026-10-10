@@ -36,6 +36,8 @@ pub enum BlockKind {
     Task,
     /// A turn the harness started on its own — collapsible, secondary.
     Notice,
+    /// One-line marker before the promoted agent turn; not collapsible.
+    AgentTurn,
 }
 
 /// A content block within a block-aware editor.
@@ -76,7 +78,7 @@ pub fn block_kind_bg(kind: BlockKind) -> Color {
     match kind {
         BlockKind::User => theme::chat_bg_user(),
         BlockKind::Assistant => theme::chat_bg_assistant(),
-        BlockKind::Reasoning | BlockKind::Notice => theme::chat_bg_system(),
+        BlockKind::Reasoning | BlockKind::Notice | BlockKind::AgentTurn => theme::chat_bg_system(),
         BlockKind::Activity | BlockKind::ToolUse | BlockKind::Task => theme::chat_bg_tool_use(),
         BlockKind::ToolResult => theme::chat_bg_tool_result(),
         BlockKind::System => theme::chat_bg_system(),
@@ -127,7 +129,8 @@ pub(crate) fn block_header_color(kind: BlockKind) -> Color {
         | BlockKind::Activity
         | BlockKind::ToolUse
         | BlockKind::Task
-        | BlockKind::Notice => theme::text_muted(),
+        | BlockKind::Notice
+        | BlockKind::AgentTurn => theme::text_muted(),
         BlockKind::ToolResult => theme::text_secondary(),
         BlockKind::System => theme::text_muted(),
         BlockKind::UserChoiceQuestion | BlockKind::UserChoiceAnswer => theme::text_secondary(),

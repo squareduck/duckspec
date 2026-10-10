@@ -129,7 +129,7 @@ the same session.
 - **THEN** the orientation is part of the message body sent on that turn
 
 > test: code
-> - crates/duckboard/src/area/interaction.rs:1081
+> - crates/duckboard/src/area/interaction.rs:1083
 
 ### Scenario: Orientation is present when the project has no AGENTS.md
 
@@ -138,7 +138,7 @@ the same session.
 - **THEN** the orientation is part of the message body sent on that turn
 
 > test: code
-> - crates/duckboard/src/area/interaction.rs:1098
+> - crates/duckboard/src/area/interaction.rs:1100
 
 ### Scenario: A resumed session does not repeat the orientation
 
@@ -147,7 +147,7 @@ the same session.
 - **THEN** the orientation is not included again
 
 > test: code
-> - crates/duckboard/src/area/interaction.rs:1118
+> - crates/duckboard/src/area/interaction.rs:1120
 
 ## Requirement: Current review in orientation
 

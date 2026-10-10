@@ -614,12 +614,20 @@ pub enum TranscriptSeg {
     Task {
         task: BackgroundTask,
     },
-    /// One turn the harness started on its own; never an Answer.
+    /// One turn the harness started on its own that is not promoted to the
+    /// answer.
     Notice {
         /// Linked task's title, when the notice has a link the session knows.
         task_title: Option<String>,
         state: NoticeState,
         lines: Vec<String>,
+    },
+    /// Start of the promoted agent turn: one line saying why the agent
+    /// spoke. The turn's content follows as ordinary segments.
+    AgentTurn {
+        /// Linked task's title, when the turn has a link the session knows.
+        task_title: Option<String>,
+        state: NoticeState,
     },
 }
 
@@ -653,9 +661,12 @@ pub fn build_transcript_segments(session: &ChatSession) -> Vec<TranscriptSeg> {
     let mut segs: Vec<TranscriptSeg> = Vec::new();
     // Within the open Activity: row order + id → index for pairing.
     let mut activity_index: HashMap<String, usize> = HashMap::new();
+    // Agent turns whose content builds as ordinary segments.
+    let promoted = interaction::promoted_agent_turns(session);
     // Notice that notice-flagged content joins. A user message sent during
     // an agent turn may sit between its pieces, so this is an index, not
-    // "the last segment".
+    // "the last segment". `None` after a promoted agent turn starts: its
+    // content takes the ordinary path.
     let mut notice: Option<usize> = None;
     // Task anchors met inside an open Activity. A harness reports a task
     // between its spawning tool call and that call's result, so placing the
@@ -663,9 +674,10 @@ pub fn build_transcript_segments(session: &ChatSession) -> Vec<TranscriptSeg> {
     // right after the group instead.
     let mut deferred_tasks: Vec<TranscriptSeg> = Vec::new();
 
-    for msg in &session.messages {
+    for (msg_idx, msg) in session.messages.iter().enumerate() {
         for cb in &msg.content {
-            let continues_activity = !msg.notice
+            let folds_into_notice = msg.notice && notice.is_some();
+            let continues_activity = !folds_into_notice
                 && matches!(
                     cb,
                     ContentBlock::ToolUse { .. }
@@ -677,15 +689,24 @@ pub fn build_transcript_segments(session: &ChatSession) -> Vec<TranscriptSeg> {
             }
             if let ContentBlock::NoticeStart { task_id, state } = cb {
                 activity_index.clear();
-                notice = Some(segs.len());
-                segs.push(TranscriptSeg::Notice {
-                    task_title: task_id
-                        .as_deref()
-                        .and_then(|id| session.tasks.iter().find(|t| t.id == id))
-                        .map(|t| t.title.clone()),
-                    state: *state,
-                    lines: Vec::new(),
-                });
+                let task_title = task_id
+                    .as_deref()
+                    .and_then(|id| session.tasks.iter().find(|t| t.id == id))
+                    .map(|t| t.title.clone());
+                if promoted.contains(&msg_idx) {
+                    notice = None;
+                    segs.push(TranscriptSeg::AgentTurn {
+                        task_title,
+                        state: *state,
+                    });
+                } else {
+                    notice = Some(segs.len());
+                    segs.push(TranscriptSeg::Notice {
+                        task_title,
+                        state: *state,
+                        lines: Vec::new(),
+                    });
+                }
                 continue;
             }
             if let ContentBlock::Task { task_id } = cb {
@@ -700,9 +721,7 @@ pub fn build_transcript_segments(session: &ChatSession) -> Vec<TranscriptSeg> {
                 }
                 continue;
             }
-            if msg.notice
-                && let Some(idx) = notice
-            {
+            if folds_into_notice && let Some(idx) = notice {
                 append_notice_content(&mut segs[idx], cb);
                 continue;
             }
@@ -789,6 +808,11 @@ pub fn build_transcript_segments(session: &ChatSession) -> Vec<TranscriptSeg> {
 
     segs.append(&mut deferred_tasks);
 
+    // An open agent turn with no notice to fold into is the promoted one: it
+    // streams like a user turn even though `is_streaming` is false.
+    let promoted_open = session.notice_open() && notice.is_none();
+    let streaming = session.is_streaming || promoted_open;
+
     // Live stream buffers: notice text streams into its open notice, even
     // when the user has sent during the agent turn; otherwise they append to
     // or open Thinking / Answer segments.
@@ -796,7 +820,7 @@ pub fn build_transcript_segments(session: &ChatSession) -> Vec<TranscriptSeg> {
         if let TranscriptSeg::Notice { lines, .. } = &mut segs[idx] {
             lines.extend(text_lines(&session.pending_text));
         }
-    } else if session.is_streaming {
+    } else if streaming {
         if !session.pending_reasoning.is_empty() {
             activity_index.clear();
             append_thinking(&mut segs, &session.pending_reasoning, true);
@@ -813,7 +837,6 @@ pub fn build_transcript_segments(session: &ChatSession) -> Vec<TranscriptSeg> {
     // this kind". Committed reasoning is built with live=false above; while
     // streaming and no following Answer, Thinking stays open so collapse
     // policy does not snap it shut when tools start.
-    let streaming = session.is_streaming;
     let answer_after: Vec<bool> = (0..segs.len())
         .map(|i| {
             segs[i + 1..]
@@ -927,6 +950,10 @@ pub struct CollapseState {
     pub collapsed: bool,
     /// Once true, auto-collapse must not force this segment shut again.
     pub user_set: bool,
+    /// Kind of the segment this state was made for. A different kind at the
+    /// same index (an agent turn switching between Notice and promoted)
+    /// starts over from first-sight defaults.
+    kind: Option<std::mem::Discriminant<TranscriptSeg>>,
 }
 
 /// First-sight default: live Thinking/Activity expanded; settled collapsed.
@@ -939,6 +966,7 @@ fn first_sight_collapsed(seg: &TranscriptSeg) -> bool {
         TranscriptSeg::User { .. }
         | TranscriptSeg::System { .. }
         | TranscriptSeg::Answer { .. }
+        | TranscriptSeg::AgentTurn { .. }
         | TranscriptSeg::UserChoiceQuestion { .. }
         | TranscriptSeg::UserChoiceAnswer { .. } => false,
     }
@@ -967,14 +995,18 @@ pub fn sync_collapse_states(states: &mut Vec<CollapseState>, segs: &[TranscriptS
         states.truncate(segs.len());
     }
     while states.len() < segs.len() {
-        let i = states.len();
-        states.push(CollapseState {
-            collapsed: first_sight_collapsed(&segs[i]),
-            user_set: false,
-        });
+        states.push(CollapseState::default());
     }
 
     for (i, seg) in segs.iter().enumerate() {
+        let kind = Some(std::mem::discriminant(seg));
+        if states[i].kind != kind {
+            states[i] = CollapseState {
+                collapsed: first_sight_collapsed(seg),
+                user_set: false,
+                kind,
+            };
+        }
         if states[i].user_set {
             continue;
         }
@@ -994,6 +1026,7 @@ pub fn sync_collapse_states(states: &mut Vec<CollapseState>, segs: &[TranscriptS
             TranscriptSeg::User { .. }
             | TranscriptSeg::System { .. }
             | TranscriptSeg::Answer { .. }
+            | TranscriptSeg::AgentTurn { .. }
             | TranscriptSeg::UserChoiceQuestion { .. }
             | TranscriptSeg::UserChoiceAnswer { .. } => {
                 states[i].collapsed = false;
@@ -1138,6 +1171,11 @@ pub fn blocks_from_segments(segs: &[TranscriptSeg]) -> Vec<Block> {
                 BlockKind::Notice,
                 notice_label(task_title.as_deref(), *state),
                 lines.clone(),
+            ),
+            TranscriptSeg::AgentTurn { task_title, state } => Block::new(
+                BlockKind::AgentTurn,
+                notice_label(task_title.as_deref(), *state),
+                Vec::new(),
             ),
         })
         .collect()
@@ -2230,6 +2268,7 @@ fn view_block<'a>(
         | BlockKind::Notice => {
             view_activity_block(idx, block, editor, collapsed, hl_ranges, hl_current)
         }
+        BlockKind::AgentTurn => view_agent_turn_marker(block),
         BlockKind::User | BlockKind::Assistant | BlockKind::System => {
             view_prose_block(idx, block, editor, hl_ranges, hl_current, is_last_answer)
         }
@@ -2344,6 +2383,19 @@ fn secondary_segment_header<'a>(
         .into();
     container(header_content)
         .padding([theme::SPACING_XS, theme::SPACING_MD])
+        .width(Length::Fill)
+        .into()
+}
+
+/// Promoted agent turn marker: the muted secondary-header line, with nothing
+/// to open.
+fn view_agent_turn_marker<'a>(block: &'a Block) -> Element<'a, Msg> {
+    let label = text(block.label.clone())
+        .size(theme::content_size())
+        .font(theme::content_font())
+        .color(theme::text_muted());
+    container(container(label).padding([theme::SPACING_XS, theme::SPACING_MD]))
+        .padding([0.0, theme::SPACING_SM])
         .width(Length::Fill)
         .into()
 }
@@ -3997,13 +4049,23 @@ mod tests {
         assert_eq!(blocks[1].lines, ["Build passed"]);
     }
 
-    /// @spec chat/transcript Segment construction: Notice content yields one Notice segment, never an Answer
+    fn user_message(text: &str) -> crate::chat_store::ChatMessage {
+        crate::chat_store::ChatMessage {
+            role: Role::User,
+            content: vec![ContentBlock::Text(text.into())],
+            timestamp: String::new(),
+            is_priming: false,
+            notice: false,
+        }
+    }
+
+    /// @spec chat/transcript Segment construction: A non-promoted agent turn yields one Notice segment
     #[test]
-    fn notice_content_yields_one_notice_segment_never_an_answer() {
+    fn a_non_promoted_agent_turn_yields_one_notice_segment() {
         use crate::chat_store::NoticeState;
         use duckchat::event::TaskState;
-        // GIVEN a session holding a notice with text and tool content,
-        // followed by a user turn with an answer.
+        // GIVEN a session holding an agent turn with text and tool content,
+        // AND a later agent turn, followed by a user turn with an answer.
         let mut session = ChatSession::new("test".into());
         session.upsert_task(&task_update(
             "t1",
@@ -4017,20 +4079,17 @@ mod tests {
         session.push_assistant(tool_use("call-2", "Read", r#"{"file_path":"src/lib.rs"}"#));
         session.push_assistant(ContentBlock::Text("Fixed the first.".into()));
         session.end_notice(NoticeState::Closed);
-        session.messages.push(crate::chat_store::ChatMessage {
-            role: Role::User,
-            content: vec![ContentBlock::Text("and the second?".into())],
-            timestamp: String::new(),
-            is_priming: false,
-            notice: false,
-        });
-        session.push_assistant(ContentBlock::Text("Fixed too.".into()));
+        session.open_notice();
+        session.push_assistant(ContentBlock::Text("Both are fixed.".into()));
+        session.end_notice(NoticeState::Closed);
+        session.messages.push(user_message("and the docs?"));
+        session.push_assistant(ContentBlock::Text("Docs too.".into()));
 
         // WHEN the transcript segments are built.
         let segs = build_transcript_segments(&session);
 
-        // THEN the notice content forms a single Notice segment carrying the
-        // notice's task link.
+        // THEN the first agent turn's content forms a single Notice segment
+        // carrying its task link.
         let notices: Vec<_> = segs
             .iter()
             .filter_map(|s| match s {
@@ -4047,7 +4106,7 @@ mod tests {
         assert!(lines[1].starts_with("· Read"), "{lines:?}");
         assert_eq!(lines[2], "Fixed the first.");
 
-        // AND no Answer segment is built from the notice content.
+        // AND no Answer segment is built from that content.
         let answers: Vec<_> = segs
             .iter()
             .filter_map(|s| match s {
@@ -4055,7 +4114,13 @@ mod tests {
                 _ => None,
             })
             .collect();
-        assert_eq!(answers, [vec!["Fixed too.".to_string()]]);
+        assert_eq!(
+            answers,
+            [
+                vec!["Both are fixed.".to_string()],
+                vec!["Docs too.".to_string()]
+            ]
+        );
         assert!(
             !segs
                 .iter()
@@ -4065,9 +4130,109 @@ mod tests {
         // AND the following user turn yields its own segments.
         assert!(matches!(segs[0], TranscriptSeg::Task { .. }));
         assert!(matches!(segs[1], TranscriptSeg::Notice { .. }));
-        assert!(matches!(segs[2], TranscriptSeg::User { .. }));
+        assert!(matches!(segs[2], TranscriptSeg::AgentTurn { .. }));
         assert!(matches!(segs[3], TranscriptSeg::Answer { .. }));
-        assert_eq!(segs.len(), 4);
+        assert!(matches!(segs[4], TranscriptSeg::User { .. }));
+        assert!(matches!(segs[5], TranscriptSeg::Answer { .. }));
+        assert_eq!(segs.len(), 6);
+    }
+
+    /// @spec chat/transcript Segment construction: A promoted agent turn yields a marker then ordinary segments
+    #[test]
+    fn a_promoted_agent_turn_yields_a_marker_then_ordinary_segments() {
+        use crate::chat_store::NoticeState;
+        use duckchat::event::TaskState;
+        // GIVEN a user turn ending in an Answer.
+        let mut session = ChatSession::new("test".into());
+        session.messages.push(user_message("/ds-review"));
+        session.push_assistant(ContentBlock::Text("Agents are running.".into()));
+        session.upsert_task(&task_update(
+            "t1",
+            TaskState::Completed,
+            "Review agent",
+            None,
+            None,
+        ));
+        // AND a following promoted agent turn with reasoning, tool, and text
+        // content.
+        session.open_notice();
+        session.push_assistant(ContentBlock::Reasoning("Checking the findings.".into()));
+        session.push_assistant(tool_use("call-1", "Read", r#"{"file_path":"src/lib.rs"}"#));
+        session.push_assistant(ContentBlock::Text("The review has 3 findings.".into()));
+        session.end_notice(NoticeState::Closed);
+
+        // WHEN the transcript segments are built.
+        let segs = build_transcript_segments(&session);
+
+        // THEN the agent turn yields an agent-turn marker carrying its task
+        // link.
+        let marker = segs
+            .iter()
+            .position(|s| matches!(s, TranscriptSeg::AgentTurn { .. }))
+            .expect("agent-turn marker");
+        assert_eq!(
+            segs[marker],
+            TranscriptSeg::AgentTurn {
+                task_title: Some("Review agent".into()),
+                state: NoticeState::Closed,
+            }
+        );
+        // AND the marker is followed by Thinking, Activity, and Answer
+        // segments in order.
+        assert!(matches!(segs[marker + 1], TranscriptSeg::Thinking { .. }));
+        assert!(matches!(segs[marker + 2], TranscriptSeg::Activity { .. }));
+        assert_eq!(
+            segs[marker + 3],
+            TranscriptSeg::Answer {
+                lines: vec!["The review has 3 findings.".into()],
+                live: false,
+            }
+        );
+        assert_eq!(segs.len(), marker + 4);
+        // AND the agent turn's Answer is a separate segment from the user
+        // turn's Answer.
+        assert_eq!(
+            segs[1],
+            TranscriptSeg::Answer {
+                lines: vec!["Agents are running.".into()],
+                live: false,
+            }
+        );
+    }
+
+    /// @spec chat/transcript Segment construction: An open promoted agent turn streams as a live Answer
+    #[test]
+    fn an_open_promoted_agent_turn_streams_as_a_live_answer() {
+        // GIVEN no user turn streaming.
+        let mut session = ChatSession::new("test".into());
+        session.messages.push(user_message("/ds-review"));
+        session.push_assistant(ContentBlock::Text("Agents are running.".into()));
+        assert!(!session.is_streaming);
+        // AND an open promoted agent turn with pending reasoning and pending
+        // text.
+        session.open_notice();
+        session.pending_reasoning = "Compiling findings.".into();
+        session.pending_text = "The review has".into();
+
+        // WHEN the transcript segments are built.
+        let segs = build_transcript_segments(&session);
+
+        // THEN the segments end in a Thinking segment then one live Answer
+        // segment.
+        let n = segs.len();
+        assert!(matches!(segs[n - 3], TranscriptSeg::AgentTurn { .. }));
+        assert!(matches!(
+            &segs[n - 2],
+            TranscriptSeg::Thinking { lines, .. } if lines == &["Compiling findings."]
+        ));
+        // AND the live Answer holds the pending text.
+        assert_eq!(
+            segs[n - 1],
+            TranscriptSeg::Answer {
+                lines: vec!["The review has".into()],
+                live: true,
+            }
+        );
     }
 
     /// @spec chat/transcript Collapse defaults: A Notice segment starts collapsed
@@ -4085,9 +4250,11 @@ mod tests {
             states[idx]
         };
 
-        // GIVEN a live Notice segment.
+        // GIVEN a live Notice segment (the user sent into the agent turn, so
+        // it is not promoted).
         let mut session = ChatSession::new("test".into());
         session.open_notice();
+        session.messages.push(user_message("thanks"));
         session.pending_text = "Reacting to the task".into();
         // WHEN presented without a user toggle THEN it is collapsed.
         let live = notice_state(&session);

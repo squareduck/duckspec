@@ -54,7 +54,7 @@ available.
 - **THEN** the preferred model is the per-chat pin
 
 > test: code
-> - crates/duckboard/src/area/interaction.rs:986
+> - crates/duckboard/src/area/interaction.rs:988
 
 ### Scenario: A project override is preferred over the global default
 
@@ -65,7 +65,7 @@ available.
 - **THEN** the preferred model is the project override
 
 > test: code
-> - crates/duckboard/src/area/interaction.rs:1001
+> - crates/duckboard/src/area/interaction.rs:1003
 
 ### Scenario: The global default is preferred when pin and project override are unset
 
@@ -76,7 +76,7 @@ available.
 - **THEN** the preferred model is the global default
 
 > test: code
-> - crates/duckboard/src/area/interaction.rs:1015
+> - crates/duckboard/src/area/interaction.rs:1017
 
 ### Scenario: A preferred model absent from the catalog is not available
 
@@ -86,7 +86,7 @@ available.
 - **THEN** the model for the turn is not available
 
 > test: code
-> - crates/duckboard/src/area/interaction.rs:1028
+> - crates/duckboard/src/area/interaction.rs:1030
 
 ### Scenario: With no preferred model at any cascade level, the model is not available
 
@@ -97,7 +97,7 @@ available.
 - **THEN** the model for the turn is not available
 
 > test: code
-> - crates/duckboard/src/area/interaction.rs:1047
+> - crates/duckboard/src/area/interaction.rs:1049
 
 ## Requirement: Harness dispatch
 
@@ -178,4 +178,4 @@ available. The application SHALL NOT invent a substitute model in that case.
 - **AND** no substitute model is chosen for the turn
 
 > test: code
-> - crates/duckboard/src/area/interaction.rs:1062
+> - crates/duckboard/src/area/interaction.rs:1064

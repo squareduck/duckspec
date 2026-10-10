@@ -1494,8 +1494,7 @@ fn update(state: &mut State, message: Message) -> Task<Message> {
             );
             let mut title_task_input: Option<TitleTaskInput> = None;
             // `(handle, assistant, user, gen)` — freeform oneshot, no heuristic/cmds.
-            type ReplyTaskInput = (duckchat::AgentHandle, String, Option<String>, u64);
-            let mut reply_task_input: Option<ReplyTaskInput> = None;
+            let mut reply_task_input: Option<interaction::ReplyOneshotInput> = None;
             // Staged `(folder-slug, exploration-id)` from a `ds create change`
             // tool call, committed to `pending_bindings` once the `ax` borrow
             // below is released.
@@ -1620,9 +1619,6 @@ fn update(state: &mut State, message: Message) -> Task<Message> {
                         interaction::clear_user_choice_shell(ax);
                         ax.chat_ui_dirty = true;
                         force_materialize = true;
-                        // Rebuild next actions from the new trailing assistant text.
-                        // Turn boundary: ghost starts at first ranked action.
-                        ax.refresh_next_actions(true);
                         // Detect the AGENTS.md priming turn and stage the
                         // user's actual first message for dispatch in the
                         // post-match block (where we can borrow `highlighter`
@@ -1666,26 +1662,8 @@ fn update(state: &mut State, message: Message) -> Task<Message> {
                                 ax.idea_description.clone(),
                             ));
                         }
-                        // Reply-suggestion oneshot: gated by agent input hints
-                        // and empty next-action list (skip model when ghost wins).
-                        if let Some((assistant, user)) =
-                            default_prompts::last_assistant_and_user(&ax.session)
-                        {
-                            let has_assistant = !assistant.trim().is_empty();
-                            if default_prompts::should_begin_reply_oneshot(
-                                agent_input_hints,
-                                was_priming,
-                                has_assistant,
-                                ax.next_actions.is_empty(),
-                            ) && let Some(handle) = ax.agent_handle.clone()
-                            {
-                                ax.begin_default_prompts_oneshot();
-                                let prompts_gen = ax.default_prompts_gen;
-                                reply_task_input = Some((handle, assistant, user, prompts_gen));
-                            }
-                        }
-                        // Shell empty until oneshot settles (or clear if ineligible).
-                        interaction::sync_oneshot_chips(ax, agent_input_hints);
+                        reply_task_input =
+                            interaction::post_turn_follow_ups(ax, agent_input_hints, was_priming);
                     }
                     AgentEvent::TaskUpdate(update) => {
                         // A new task or a state change is written now;
@@ -1702,13 +1680,13 @@ fn update(state: &mut State, message: Message) -> Task<Message> {
                         force_materialize = true;
                     }
                     AgentEvent::AgentTurnStarted => {
-                        interaction::apply_agent_turn_started(&mut ax.session);
+                        interaction::agent_turn_started(ax, agent_input_hints);
                         ax.needs_flush = true;
                         ax.chat_ui_dirty = true;
                         force_materialize = true;
                     }
                     AgentEvent::AgentTurnEnded => {
-                        interaction::apply_agent_turn_ended(&mut ax.session);
+                        reply_task_input = interaction::agent_turn_ended(ax, agent_input_hints);
                         ax.needs_flush = !interaction::persist_session_snapshot(
                             &ax.session,
                             proj_root.as_deref(),
@@ -4458,6 +4436,7 @@ fn chat_block_role_label(kind: widget::text_edit::BlockKind) -> &'static str {
         widget::text_edit::BlockKind::UserChoiceAnswer => "Answer",
         widget::text_edit::BlockKind::Task => "Task",
         widget::text_edit::BlockKind::Notice => "Notice",
+        widget::text_edit::BlockKind::AgentTurn => "Notice",
     }
 }
 

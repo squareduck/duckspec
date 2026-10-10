@@ -19,7 +19,7 @@ counted on source lines and source characters.
 - **THEN** the body is oversized
 
 > test: code
-> - crates/duckboard/src/area/interaction.rs:2933
+> - crates/duckboard/src/area/interaction.rs:3148
 
 ### Scenario: Over the character cap on a single long line
 
@@ -31,7 +31,7 @@ counted on source lines and source characters.
 - **THEN** the body is oversized
 
 > test: code
-> - crates/duckboard/src/area/interaction.rs:2947
+> - crates/duckboard/src/area/interaction.rs:3162
 
 ## Requirement: User display prefix
 
@@ -50,7 +50,7 @@ highlight; the session keeps the full text.
 - **AND** the session still holds the full user message body
 
 > test: code
-> - crates/duckboard/src/area/interaction.rs:2980
+> - crates/duckboard/src/area/interaction.rs:3195
 
 ### Scenario: Copy full writes the stored user body
 
@@ -59,7 +59,7 @@ highlight; the session keeps the full text.
 - **THEN** the clipboard receives the full stored user message body
 
 > test: code
-> - crates/duckboard/src/area/interaction.rs:3014
+> - crates/duckboard/src/area/interaction.rs:3229
 
 ## Requirement: Composer and queue highlight
 
@@ -80,7 +80,7 @@ oversized.
 - **AND** the under-gate composer has syntax highlight
 
 > test: code
-> - crates/duckboard/src/area/interaction.rs:3035
+> - crates/duckboard/src/area/interaction.rs:3250
 
 ### Scenario: Theme rehighlight skips truncated user cards and oversized composer and queue
 
@@ -91,4 +91,4 @@ oversized.
 - **THEN** those editors have no syntax highlight
 
 > test: code
-> - crates/duckboard/src/area/interaction.rs:3055
+> - crates/duckboard/src/area/interaction.rs:3270
